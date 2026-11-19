@@ -203,19 +203,15 @@ def _pick_config(M, N, K, group, device):
     """Static heuristics tuned on gfx1150 (16 CUs, wave32, 64 KB LDS)."""
     cus = _num_cus(device)
     if M <= 16:
-        block_m, block_n, block_k, warps = 16, 64, 64, 4
-        if K % block_k:
-            block_k = 128 if K % 128 == 0 else group
-        n_blocks = triton.cdiv(N, block_n)
-        split_k = 1
-        # enough programs to cover all CUs a few times over
-        while n_blocks * split_k < 4 * cus and K // (split_k * 2) >= block_k \
-                and (K // (split_k * 2)) % block_k == 0:
-            split_k *= 2
-        return dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
-                    SPLIT_K=split_k, GROUP_M=1, num_warps=warps, num_stages=2)
-    # gfx1150 sweep (bf16 WMMA): large M -> 128x128x32 / 4 warps / 1 stage
-    # (7.9 TFLOPs at M=1024 vs 5.2 for 64x128x64); mid M -> 128x32x64.
+        # gfx1150 sweep (M=8/16): 16x32x128, 2 warps ~29 GB/s on 12288x2048
+        # (the previous 16x64x64/4 warps ran at 8-10 GB/s); small-N/large-K
+        # shapes split K four ways.
+        if N <= 2048 and K >= 4096 and (K // 4) % 64 == 0:
+            return dict(BLOCK_M=16, BLOCK_N=32, BLOCK_K=64, SPLIT_K=4, GROUP_M=1,
+                        num_warps=2, num_stages=1)
+        block_k = 128 if K % 128 == 0 else group
+        return dict(BLOCK_M=16, BLOCK_N=32, BLOCK_K=block_k, SPLIT_K=1, GROUP_M=1,
+                    num_warps=2, num_stages=1)
     if M <= 64:
         block_m, block_n, block_k = 32, 64, 64
     elif M < 512:
