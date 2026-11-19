@@ -167,6 +167,7 @@ def _moe_w4a16_tiled_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     MUL_ROUTED_WEIGHT: tl.constexpr,
+    FAST_DEQ: tl.constexpr = False,
 ):
     """Prefill-time grouped W4A16 MoE GEMM: each packed int32 / scale is read
     once per tile and unpacked with a reshape (no per-nibble byte re-reads)."""
@@ -200,8 +201,16 @@ def _moe_w4a16_tiled_kernel(
         s = tl.load(s_rows + (k0 // GROUP + offs_g)[None, :], mask=nmask[:, None],
                     other=0.0).to(tl.float32)
         q = (wq[:, :, None] >> (offs_i * 4)[None, None, :]) & 0xF
-        q = tl.reshape((q - 8).to(tl.float32), (BLOCK_N, BKG, GROUP))
-        w = tl.reshape(q * s[:, :, None], (BLOCK_N, BLOCK_K)).to(a.dtype)
+        if FAST_DEQ:
+            if a.dtype == tl.bfloat16:
+                qf = (q | 0x4300).to(tl.int16).to(tl.bfloat16, bitcast=True) - 136.0
+            else:
+                qf = (q | 0x6400).to(tl.int16).to(tl.float16, bitcast=True) - 1032.0
+            qf = tl.reshape(qf.to(a.dtype), (BLOCK_N, BKG, GROUP))
+            w = tl.reshape(qf * s.to(a.dtype)[:, :, None], (BLOCK_N, BLOCK_K))
+        else:
+            q = tl.reshape((q - 8).to(tl.float32), (BLOCK_N, BKG, GROUP))
+            w = tl.reshape(q * s[:, :, None], (BLOCK_N, BLOCK_K)).to(a.dtype)
         acc += tl.dot(a, tl.trans(w))
     if MUL_ROUTED_WEIGHT:
         rw = tl.load(tw_ptr + tok, mask=tmask, other=0.0).to(tl.float32)
@@ -242,5 +251,6 @@ def invoke_fused_moe_wna16_tiled_v2(
             top_k=top_k, GROUP=group_size, BLOCK_SIZE_M=block_size_m,
             BLOCK_N=block_n, BLOCK_K=block_k,
             MUL_ROUTED_WEIGHT=mul_routed_weight,
+            FAST_DEQ=cfg.get("FAST_DEQ", False),
             num_warps=warps, num_stages=stages,
         )

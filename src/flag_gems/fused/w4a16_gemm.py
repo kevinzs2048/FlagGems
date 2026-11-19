@@ -56,6 +56,7 @@ def _w4a16_gemm_kernel(
     BLOCK_K: tl.constexpr,
     SPLIT_K: tl.constexpr,
     GROUP_M: tl.constexpr,
+    FAST_DEQ: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     pid_k = tl.program_id(1)
@@ -103,8 +104,19 @@ def _w4a16_gemm_kernel(
             other=0.0,
         ).to(tl.float32)
         q = (wq[:, :, None] >> (offs_i * 4)[None, None, :]) & 0xF  # [BN, BKW, 8]
-        q = tl.reshape((q - 8).to(tl.float32), (BLOCK_N, BKG, GROUP))
-        w = tl.reshape(q * s[:, :, None], (BLOCK_N, BLOCK_K)).to(x.dtype)
+        if FAST_DEQ:
+            # int4 -> bf16/fp16 by OR-ing the nibble into the mantissa of a
+            # power-of-two constant (bf16 0x4300 = 128, fp16 0x6400 = 1024):
+            # gives MAGIC + q exactly, no int->float conversion and no fp32.
+            if x.dtype == tl.bfloat16:
+                qf = (q | 0x4300).to(tl.int16).to(tl.bfloat16, bitcast=True) - 136.0
+            else:
+                qf = (q | 0x6400).to(tl.int16).to(tl.float16, bitcast=True) - 1032.0
+            qf = tl.reshape(qf.to(x.dtype), (BLOCK_N, BKG, GROUP))
+            w = tl.reshape(qf * s.to(x.dtype)[:, :, None], (BLOCK_N, BLOCK_K))
+        else:
+            q = tl.reshape((q - 8).to(tl.float32), (BLOCK_N, BKG, GROUP))
+            w = tl.reshape(q * s[:, :, None], (BLOCK_N, BLOCK_K)).to(x.dtype)
         acc += tl.dot(x, tl.trans(w))
 
     y_ptrs = y_ptr + pid_k * stride_ys + offs_m[:, None] * stride_ym + offs_n[None, :]
@@ -306,8 +318,10 @@ def _pick_config(M, N, K, group, device):
         block_m, block_n, block_k = 128, 128, 32
     if K % block_k:
         block_k = group
+    # bit-trick int4->bf16 dequant pays off once the tile is compute-bound
+    # (+9% at M=1024, -6..+5% at M=256 on gfx1150)
     return dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1,
-                GROUP_M=8, num_warps=4, num_stages=1)
+                GROUP_M=8, num_warps=4, num_stages=1, FAST_DEQ=M >= 512)
 
 
 def w4a16_gemm(x, w_q, w_s, group_size, bias=None, config=None):
