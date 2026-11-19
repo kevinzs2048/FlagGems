@@ -214,14 +214,18 @@ def _pick_config(M, N, K, group, device):
             split_k *= 2
         return dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
                     SPLIT_K=split_k, GROUP_M=1, num_warps=warps, num_stages=2)
+    # gfx1150 sweep (bf16 WMMA): large M -> 128x128x32 / 4 warps / 1 stage
+    # (7.9 TFLOPs at M=1024 vs 5.2 for 64x128x64); mid M -> 128x32x64.
     if M <= 64:
-        block_m, block_n, block_k = 32, 64, 128
+        block_m, block_n, block_k = 32, 64, 64
+    elif M < 512:
+        block_m, block_n, block_k = 128, 32, 64
     else:
-        block_m, block_n, block_k = 64, 128, 64
+        block_m, block_n, block_k = 128, 128, 32
     if K % block_k:
         block_k = group
     return dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1,
-                GROUP_M=8, num_warps=4 if M <= 64 else 8, num_stages=2)
+                GROUP_M=8, num_warps=4, num_stages=1)
 
 
 def w4a16_gemm(x, w_q, w_s, group_size, bias=None, config=None):
