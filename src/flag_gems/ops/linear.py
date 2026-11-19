@@ -431,7 +431,9 @@ def linear(input, weight, bias=None):
     elif (
         _HALF_GEMV
         and input.dtype in (torch.float16, torch.bfloat16)
-        and M <= 4
+        # linear_gemv_kernel re-reads the weight once per row of M, so large
+        # weights (lm_head) only take this path at M == 1.
+        and (M == 1 or (M <= 4 and N < 65536))
         and weight.stride(1) == 1
     ):
         output = _linear_gemv(
