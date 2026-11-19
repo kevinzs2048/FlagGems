@@ -31,6 +31,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.fused.w4a16_gemm import _dot_words, _x8_columns
+
 logger = logging.getLogger(__name__)
 
 
@@ -84,11 +86,8 @@ def _moe_w4a16_gemv_kernel(
                 wq = tl.load(w_base + kw[None, :], mask=mask_n[:, None], other=0)
                 s = tl.load(s_base + (kw // WPG)[None, :], mask=mask_n[:, None],
                             other=0.0).to(tl.float32)
-                part = tl.zeros((BLOCK_N, BLOCK_KW), dtype=tl.float32)
-                for i in tl.static_range(8):
-                    q = ((wq >> (4 * i)) & 0xF).to(tl.float32) - 8.0
-                    xi = tl.load(a_row + kw * 8 + i).to(tl.float32)
-                    part += q * xi[None, :]
+                x0, x1, x2, x3, x4, x5, x6, x7 = _x8_columns(a_row, kw, BLOCK_KW)
+                part = _dot_words(wq, x0, x1, x2, x3, x4, x5, x6, x7)
                 acc += tl.sum(part * s, axis=1)
             if MUL_ROUTED_WEIGHT:
                 acc = acc * tl.load(tw_ptr + tok).to(tl.float32)

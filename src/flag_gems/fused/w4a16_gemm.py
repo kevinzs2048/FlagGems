@@ -173,6 +173,92 @@ def _w4a16_gemv_kernel(
     )
 
 
+@triton.jit
+def _x8_columns(x_ptr, kw, BLOCK_KW: tl.constexpr):
+    """Load x[kw*8 : kw*8+8] for every word contiguously and split it into the
+    8 nibble-aligned column vectors (avoids 8 stride-8 gathers)."""
+    offs_i = tl.arange(0, 8)
+    x8 = tl.load(x_ptr + (kw * 8)[:, None] + offs_i[None, :]).to(tl.float32)
+    e, o = tl.split(tl.reshape(x8, (BLOCK_KW, 4, 2)))
+    e04, e26 = tl.split(tl.reshape(e, (BLOCK_KW, 2, 2)))
+    o15, o37 = tl.split(tl.reshape(o, (BLOCK_KW, 2, 2)))
+    x0, x4 = tl.split(e04)
+    x2, x6 = tl.split(e26)
+    x1, x5 = tl.split(o15)
+    x3, x7 = tl.split(o37)
+    return x0, x1, x2, x3, x4, x5, x6, x7
+
+
+@triton.jit
+def _dot_words(wq, x0, x1, x2, x3, x4, x5, x6, x7):
+    part = (((wq >> 0) & 0xF).to(tl.float32) - 8.0) * x0[None, :]
+    part += (((wq >> 4) & 0xF).to(tl.float32) - 8.0) * x1[None, :]
+    part += (((wq >> 8) & 0xF).to(tl.float32) - 8.0) * x2[None, :]
+    part += (((wq >> 12) & 0xF).to(tl.float32) - 8.0) * x3[None, :]
+    part += (((wq >> 16) & 0xF).to(tl.float32) - 8.0) * x4[None, :]
+    part += (((wq >> 20) & 0xF).to(tl.float32) - 8.0) * x5[None, :]
+    part += (((wq >> 24) & 0xF).to(tl.float32) - 8.0) * x6[None, :]
+    part += (((wq >> 28) & 0xF).to(tl.float32) - 8.0) * x7[None, :]
+    return part
+
+
+@triton.jit
+def _w4a16_gemv1_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    y_ptr,
+    N,
+    K,
+    stride_wn,
+    stride_sn,
+    stride_ys,
+    GROUP: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_KW: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """M == 1: contiguous x loads (80 GB/s on 12288x2048 vs 74 for the
+    gather variant on gfx1150)."""
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_w = tl.arange(0, BLOCK_KW)
+    mask_n = offs_n < N
+    kw_per_split = (K // 8) // SPLIT_K
+    kw_start = pid_k * kw_per_split
+    WPG: tl.constexpr = GROUP // 8
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for kw0 in range(0, kw_per_split, BLOCK_KW):
+        kw = kw_start + kw0 + offs_w
+        wq = tl.load(
+            w_ptr + offs_n[:, None] * stride_wn + kw[None, :],
+            mask=mask_n[:, None],
+            other=0,
+        )
+        s = tl.load(
+            s_ptr + offs_n[:, None] * stride_sn + (kw // WPG)[None, :],
+            mask=mask_n[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        x0, x1, x2, x3, x4, x5, x6, x7 = _x8_columns(x_ptr, kw, BLOCK_KW)
+        part = _dot_words(wq, x0, x1, x2, x3, x4, x5, x6, x7)
+        acc += tl.sum(part * s, axis=1)
+    tl.store(y_ptr + pid_k * stride_ys + offs_n, acc.to(y_ptr.dtype.element_ty), mask=mask_n)
+
+
+def _pick_gemv1_config(N, K):
+    KW = K // 8
+    block_kw = min(256, KW)
+    while KW % block_kw:
+        block_kw //= 2
+    if N >= 4096:
+        return dict(BLOCK_N=8, BLOCK_KW=block_kw, SPLIT_K=1, num_warps=2)
+    if K >= 4096:
+        return dict(BLOCK_N=4, BLOCK_KW=block_kw, SPLIT_K=1, num_warps=4)
+    return dict(BLOCK_N=4, BLOCK_KW=min(128, block_kw), SPLIT_K=1, num_warps=1)
+
+
 def _pick_gemv_config(M, N, K):
     """Sweep-derived (gfx1150, M=1): read whole rows (<=256 words = 1 KB),
     narrow N tiles; split K only for small-N/large-K shapes."""
@@ -278,6 +364,21 @@ def w4a16_gemm(x, w_q, w_s, group_size, bias=None, config=None):
 def _w4a16_gemv(x, w_q, w_s, group_size, bias=None, config=None):
     M, K = x.shape
     N = w_q.shape[0]
+    # v3 (contiguous x) wins on the large shapes; small ones keep the gather
+    # kernel (e.g. 64x2048: 3.2 vs 12.3 us, 2048x512: 12.1 vs 20.6 us).
+    if M == 1 and config is None and x.stride(1) == 1 and (N >= 4096 or K >= 4096):
+        cfg = _pick_gemv1_config(N, K)
+        y = torch.empty((1, N), dtype=x.dtype, device=x.device)
+        grid = (triton.cdiv(N, cfg["BLOCK_N"]), 1)
+        with torch.cuda.device(x.device):
+            _w4a16_gemv1_kernel[grid](
+                x, w_q, w_s, y, N, K, w_q.stride(0), w_s.stride(0), 0,
+                GROUP=group_size, BLOCK_N=cfg["BLOCK_N"], BLOCK_KW=cfg["BLOCK_KW"],
+                SPLIT_K=1, num_warps=cfg["num_warps"], num_stages=1,
+            )
+        if bias is not None:
+            y = y + bias
+        return y
     cfg = dict(config) if config else _pick_gemv_config(M, N, K)
     split_k = cfg.pop("SPLIT_K")
     num_warps = cfg.pop("num_warps")
