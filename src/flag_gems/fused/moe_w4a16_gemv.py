@@ -97,12 +97,17 @@ def _moe_w4a16_gemv_kernel(
 
 
 def _pick(N, K):
+    """gfx1150 sweep (GPU time, M=1, top-8): long rows -> 8 rows x whole K,
+    1 warp (w13 2048: 64 GB/s); short rows (K<=512) -> 64 rows x 32 words,
+    2 warps (w2 512: 46 -> 69 GB/s)."""
     KW = K // 8
+    if KW <= 64:
+        block_kw = min(32, KW)
+        return 64, block_kw, 2
     block_kw = min(256, KW)
     while KW % block_kw:
         block_kw //= 2
-    block_n = 8 if N >= 2048 else 4
-    return block_n, block_kw, 2
+    return 8, block_kw, 1
 
 
 def invoke_fused_moe_wna16_gemv(
