@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
@@ -283,9 +284,32 @@ def _may_transpose(weight, M):
     return M * (N * K) ** 1.5 >= _TRANSPOSE_MIN_SCORE
 
 
-def _linear_gemv(input_flat, weight, bias, M, K, N):
+_HALF_GEMV = os.environ.get("GEMS_LINEAR_HALF_GEMV", "1") == "1"
+
+
+def _half_gemv_config(N, K):
+    """bf16/fp16 small-M GEMV tiles (GPU-time sweep on gfx1150, M=1):
+    router 256x2048 11.7 -> 5.4 us, shared gate 1x2048 20 -> 2.7 us,
+    lm_head 248320x2048 12.41 -> 12.16 ms vs the BLOCK_M-padded dot path."""
+    if N >= 65536:
+        bn, bk, sk, nw = 8, 256, 1, 4
+    elif N < 16:
+        bn, bk, sk, nw = 16, 1024, 2, 4
+    else:
+        bn, bk, sk, nw = 8, 512, 1, 1
+    bk = min(bk, triton.next_power_of_2(K))
+    return bn, bk, sk, nw
+
+
+def _linear_gemv(input_flat, weight, bias, M, K, N, cfg=None):
     """y = x @ W^T + b for small M, without any BLOCK_SIZE_M padding."""
-    split_k = max(1, min(_GEMV_SPLIT_K, triton.cdiv(K, _GEMV_BLOCK_K)))
+    block_n, block_k, max_split, num_warps = cfg or (
+        _GEMV_BLOCK_N,
+        _GEMV_BLOCK_K,
+        _GEMV_SPLIT_K,
+        _GEMV_NUM_WARPS,
+    )
+    split_k = max(1, min(max_split, triton.cdiv(K, block_k)))
     k_chunk = triton.cdiv(K, split_k)
 
     partial = torch.empty(
@@ -293,8 +317,8 @@ def _linear_gemv(input_flat, weight, bias, M, K, N):
     )
     output = torch.empty((M, N), device=input_flat.device, dtype=input_flat.dtype)
 
-    grid_partial = (triton.cdiv(N, _GEMV_BLOCK_N), split_k)
-    grid_reduce = (triton.cdiv(N, _GEMV_BLOCK_N),)
+    grid_partial = (triton.cdiv(N, block_n), split_k)
+    grid_reduce = (triton.cdiv(N, block_n),)
 
     with torch_device_fn.device(input_flat.device):
         linear_gemv_kernel[grid_partial](
@@ -313,9 +337,9 @@ def _linear_gemv(input_flat, weight, bias, M, K, N):
             partial.stride(1),
             k_chunk,
             BLOCK_SIZE_M=M,
-            BLOCK_SIZE_N=_GEMV_BLOCK_N,
-            BLOCK_SIZE_K=_GEMV_BLOCK_K,
-            num_warps=_GEMV_NUM_WARPS,
+            BLOCK_SIZE_N=block_n,
+            BLOCK_SIZE_K=block_k,
+            num_warps=num_warps,
             num_stages=_GEMV_NUM_STAGES,
         )
         linear_gemv_reduce_kernel[grid_reduce](
@@ -332,7 +356,7 @@ def _linear_gemv(input_flat, weight, bias, M, K, N):
             _bias_stride(bias),
             split_k,
             BIAS=bias is not None,
-            BLOCK_SIZE_N=_GEMV_BLOCK_N,
+            BLOCK_SIZE_N=block_n,
         )
     return output
 
@@ -404,6 +428,15 @@ def linear(input, weight, bias=None):
 
     if input.dtype == torch.float32 and M <= _GEMV_MAX_M:
         output = _linear_gemv(input_flat, weight, bias, M, K, N)
+    elif (
+        _HALF_GEMV
+        and input.dtype in (torch.float16, torch.bfloat16)
+        and M <= 4
+        and weight.stride(1) == 1
+    ):
+        output = _linear_gemv(
+            input_flat, weight, bias, M, K, N, _half_gemv_config(N, K)
+        )
     else:
         output = _linear_dot(input_flat, weight, bias, M, N, K, input.device)
 
