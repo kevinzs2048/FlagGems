@@ -1,0 +1,302 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Grouped W4A16 GEMM: y = x @ dequant(w).T
+
+Weights stay in the compressed-tensors "pack-quantized" checkpoint layout, so
+no repacking is needed at load time:
+
+* ``w_q``     int32 ``[N, K // 8]``  -- 8 int4 values per word along K,
+                                       low nibble first (``k = 8 * j + i``)
+* ``w_s``     fp16/bf16 ``[N, K // G]`` -- one scale per group of ``G`` along K
+* encoding    ``uint4b8`` (symmetric): ``w = (q - 8) * s``
+
+One tiled kernel serves decode and prefill: the int4 tile is unpacked,
+scaled to the activation dtype and fed to ``tl.dot`` (WMMA on RDNA, MFMA on
+CDNA).  Small-N shapes split K across programs; partials are reduced in fp32.
+"""
+
+import logging
+
+import torch
+import triton
+import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _w4a16_gemm_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    y_ptr,
+    M,
+    N,
+    K,
+    stride_xm,
+    stride_wn,
+    stride_sn,
+    stride_ys,
+    stride_ym,
+    GROUP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    # grouped ordering for L2 reuse of the weight tiles across M blocks
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    k_per_split = K // SPLIT_K
+    k_start = pid_k * k_per_split
+
+    BKW: tl.constexpr = BLOCK_K // 8
+    BKG: tl.constexpr = BLOCK_K // GROUP
+    offs_w = tl.arange(0, BKW)
+    offs_g = tl.arange(0, BKG)
+    offs_i = tl.arange(0, 8)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, k_per_split, BLOCK_K):
+        k = k_start + k0 + offs_k
+        x = tl.load(
+            x_ptr + offs_m[:, None] * stride_xm + k[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        # each packed word / scale is loaded exactly once
+        wq = tl.load(
+            w_ptr + offs_n[:, None] * stride_wn + ((k_start + k0) // 8 + offs_w)[None, :],
+            mask=mask_n[:, None],
+            other=0,
+        )
+        s = tl.load(
+            s_ptr + offs_n[:, None] * stride_sn + ((k_start + k0) // GROUP + offs_g)[None, :],
+            mask=mask_n[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        q = (wq[:, :, None] >> (offs_i * 4)[None, None, :]) & 0xF  # [BN, BKW, 8]
+        q = tl.reshape((q - 8).to(tl.float32), (BLOCK_N, BKG, GROUP))
+        w = tl.reshape(q * s[:, :, None], (BLOCK_N, BLOCK_K)).to(x.dtype)
+        acc += tl.dot(x, tl.trans(w))
+
+    y_ptrs = y_ptr + pid_k * stride_ys + offs_m[:, None] * stride_ym + offs_n[None, :]
+    tl.store(y_ptrs, acc.to(y_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit
+def _w4a16_gemv_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    y_ptr,
+    M,
+    N,
+    K,
+    stride_xm,
+    stride_wn,
+    stride_sn,
+    stride_ys,
+    stride_ym,
+    GROUP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_KW: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """Small-M path: no tensor cores, one packed word loaded once, long
+    contiguous K runs per weight row (bandwidth bound)."""
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_w = tl.arange(0, BLOCK_KW)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    KW = K // 8
+    kw_per_split = KW // SPLIT_K
+    kw_start = pid_k * kw_per_split
+    WPG: tl.constexpr = GROUP // 8
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for kw0 in range(0, kw_per_split, BLOCK_KW):
+        kw = kw_start + kw0 + offs_w
+        wq = tl.load(
+            w_ptr + offs_n[:, None] * stride_wn + kw[None, :],
+            mask=mask_n[:, None],
+            other=0,
+        )
+        s = tl.load(
+            s_ptr + offs_n[:, None] * stride_sn + (kw // WPG)[None, :],
+            mask=mask_n[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        part = tl.zeros((BLOCK_M, BLOCK_N, BLOCK_KW), dtype=tl.float32)
+        for i in tl.static_range(8):
+            q = ((wq >> (4 * i)) & 0xF).to(tl.float32) - 8.0
+            xi = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm + (kw * 8 + i)[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            part += q[None, :, :] * xi[:, None, :]
+        acc += tl.sum(part * s[None, :, :], axis=2)
+    y_ptrs = y_ptr + pid_k * stride_ys + offs_m[:, None] * stride_ym + offs_n[None, :]
+    tl.store(
+        y_ptrs, acc.to(y_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :]
+    )
+
+
+def _pick_gemv_config(M, N, K):
+    """Sweep-derived (gfx1150, M=1): read whole rows (<=256 words = 1 KB),
+    narrow N tiles; split K only for small-N/large-K shapes."""
+    KW = K // 8
+    block_m = triton.next_power_of_2(M)
+    block_kw = min(256 if block_m == 1 else 128, KW)
+    while KW % block_kw:
+        block_kw //= 2
+    if N >= 4096:
+        block_n, warps = 8, 2
+    elif K >= 4096:
+        block_n, warps = 2, 1
+    else:
+        block_n, warps = 4, 2
+    split_k = 2 if (KW // block_kw) % 2 == 0 and KW >= 512 and N < 4096 else 1
+    return dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_KW=block_kw,
+                SPLIT_K=split_k, num_warps=warps, num_stages=1)
+
+
+def _num_cus(device) -> int:
+    try:
+        return torch.cuda.get_device_properties(device).multi_processor_count
+    except Exception:
+        return 16
+
+
+def _pick_config(M, N, K, group, device):
+    """Static heuristics tuned on gfx1150 (16 CUs, wave32, 64 KB LDS)."""
+    cus = _num_cus(device)
+    if M <= 16:
+        block_m, block_n, block_k, warps = 16, 64, 64, 4
+        if K % block_k:
+            block_k = 128 if K % 128 == 0 else group
+        n_blocks = triton.cdiv(N, block_n)
+        split_k = 1
+        # enough programs to cover all CUs a few times over
+        while n_blocks * split_k < 4 * cus and K // (split_k * 2) >= block_k \
+                and (K // (split_k * 2)) % block_k == 0:
+            split_k *= 2
+        return dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
+                    SPLIT_K=split_k, GROUP_M=1, num_warps=warps, num_stages=2)
+    if M <= 64:
+        block_m, block_n, block_k = 32, 64, 128
+    else:
+        block_m, block_n, block_k = 64, 128, 64
+    if K % block_k:
+        block_k = group
+    return dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1,
+                GROUP_M=8, num_warps=4 if M <= 64 else 8, num_stages=2)
+
+
+def w4a16_gemm(x, w_q, w_s, group_size, bias=None, config=None):
+    """y[M, N] = x[M, K] @ dequant(w_q, w_s)[N, K].T (+ bias)."""
+    logger.debug("GEMS W4A16_GEMM")
+    assert x.dim() == 2 and x.stride(1) == 1
+    assert w_q.dtype == torch.int32 and w_q.stride(1) == 1
+    M, K = x.shape
+    N = w_q.shape[0]
+    assert w_q.shape[1] * 8 == K, (w_q.shape, K)
+    assert K % group_size == 0 and w_s.shape == (N, K // group_size)
+    if config is None and M <= 4:
+        return _w4a16_gemv(x, w_q, w_s, group_size, bias)
+    cfg = dict(config) if config else _pick_config(M, N, K, group_size, x.device)
+    split_k = cfg.pop("SPLIT_K")
+    num_warps = cfg.pop("num_warps")
+    num_stages = cfg.pop("num_stages")
+    assert (K // split_k) % cfg["BLOCK_K"] == 0, (K, split_k, cfg)
+    if split_k == 1:
+        y = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    else:
+        y = torch.empty((split_k, M, N), dtype=torch.float32, device=x.device)
+    grid = (
+        triton.cdiv(M, cfg["BLOCK_M"]) * triton.cdiv(N, cfg["BLOCK_N"]),
+        split_k,
+    )
+    with torch.cuda.device(x.device):
+        _w4a16_gemm_kernel[grid](
+            x,
+            w_q,
+            w_s,
+            y,
+            M,
+            N,
+            K,
+            x.stride(0),
+            w_q.stride(0),
+            w_s.stride(0),
+            M * N if split_k > 1 else 0,
+            N,
+            GROUP=group_size,
+            SPLIT_K=split_k,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            **cfg,
+        )
+    if split_k > 1:
+        y = y.sum(0).to(x.dtype)
+    if bias is not None:
+        y = y + bias
+    return y
+
+
+def _w4a16_gemv(x, w_q, w_s, group_size, bias=None, config=None):
+    M, K = x.shape
+    N = w_q.shape[0]
+    cfg = dict(config) if config else _pick_gemv_config(M, N, K)
+    split_k = cfg.pop("SPLIT_K")
+    num_warps = cfg.pop("num_warps")
+    num_stages = cfg.pop("num_stages")
+    if split_k == 1:
+        y = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    else:
+        y = torch.empty((split_k, M, N), dtype=torch.float32, device=x.device)
+    grid = (triton.cdiv(N, cfg["BLOCK_N"]), split_k)
+    with torch.cuda.device(x.device):
+        _w4a16_gemv_kernel[grid](
+            x, w_q, w_s, y, M, N, K,
+            x.stride(0), w_q.stride(0), w_s.stride(0),
+            M * N if split_k > 1 else 0, N,
+            GROUP=group_size, SPLIT_K=split_k,
+            num_warps=num_warps, num_stages=num_stages, **cfg,
+        )
+    if split_k > 1:
+        y = y.sum(0).to(x.dtype)
+    if bias is not None:
+        y = y + bias
+    return y
