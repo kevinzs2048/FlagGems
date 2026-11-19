@@ -1,0 +1,137 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Decode-time (few tokens) grouped W4A16 MoE expert GEMM.
+
+Drop-in for ``invoke_fused_moe_wna16_triton_kernel`` when only a handful of
+(token, expert) pairs exist.  The tiled ``fused_moe_kernel_gptq_awq`` spends a
+16-row ``tl.dot`` tile on a single valid row and re-reads every packed byte
+twice; this kernel walks the aligned blocks, skips padding rows with a scalar
+branch and streams each expert row once (int32 words, whole K).
+
+Weights: ``B`` uint8 ``[E, N, K // 2]`` (two int4 per byte, low nibble first,
+i.e. the compressed-tensors int32 ``[E, N, K // 8]`` words viewed as bytes),
+``B_scale`` ``[E, N, K // G]``; symmetric ``uint4b8``.
+"""
+
+import logging
+
+import torch
+import triton
+import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _moe_w4a16_gemv_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    s_ptr,
+    tw_ptr,
+    sorted_ptr,
+    expert_ids_ptr,
+    ntpp_ptr,
+    N,
+    K,
+    num_valid,
+    stride_am,
+    stride_be,
+    stride_bn,
+    stride_cm,
+    stride_se,
+    stride_sn,
+    top_k: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_KW: tl.constexpr,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+):
+    blk = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    if blk * BLOCK_SIZE_M >= tl.load(ntpp_ptr):
+        return
+    expert = tl.load(expert_ids_ptr + blk).to(tl.int64)
+    if expert < 0:
+        return
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    offs_w = tl.arange(0, BLOCK_KW)
+    KW = K // 8
+    WPG: tl.constexpr = GROUP // 8
+    w_base = b_ptr + expert * stride_be + offs_n[:, None] * stride_bn
+    s_base = s_ptr + expert * stride_se + offs_n[:, None] * stride_sn
+    for r in range(BLOCK_SIZE_M):
+        tok = tl.load(sorted_ptr + blk * BLOCK_SIZE_M + r)
+        if tok < num_valid:
+            a_row = a_ptr + (tok // top_k).to(tl.int64) * stride_am
+            acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            for kw0 in range(0, KW, BLOCK_KW):
+                kw = kw0 + offs_w
+                wq = tl.load(w_base + kw[None, :], mask=mask_n[:, None], other=0)
+                s = tl.load(s_base + (kw // WPG)[None, :], mask=mask_n[:, None],
+                            other=0.0).to(tl.float32)
+                part = tl.zeros((BLOCK_N, BLOCK_KW), dtype=tl.float32)
+                for i in tl.static_range(8):
+                    q = ((wq >> (4 * i)) & 0xF).to(tl.float32) - 8.0
+                    xi = tl.load(a_row + kw * 8 + i).to(tl.float32)
+                    part += q * xi[None, :]
+                acc += tl.sum(part * s, axis=1)
+            if MUL_ROUTED_WEIGHT:
+                acc = acc * tl.load(tw_ptr + tok).to(tl.float32)
+            tl.store(c_ptr + tok.to(tl.int64) * stride_cm + offs_n,
+                     acc.to(c_ptr.dtype.element_ty), mask=mask_n)
+
+
+def _pick(N, K):
+    KW = K // 8
+    block_kw = min(256, KW)
+    while KW % block_kw:
+        block_kw //= 2
+    block_n = 8 if N >= 2048 else 4
+    return block_n, block_kw, 2
+
+
+def invoke_fused_moe_wna16_gemv(
+    A, B, C, B_scale, topk_weights, sorted_token_ids, expert_ids,
+    num_tokens_post_padded, mul_routed_weight, top_k, block_size_m, group_size,
+):
+    """Same contract as invoke_fused_moe_wna16_triton_kernel (int4, no zp)."""
+    logger.debug("GEMS MOE W4A16 GEMV")
+    M = A.size(0)
+    num_valid = M * top_k  # == topk_ids.numel() for this launch
+    E, N, K2 = B.shape
+    K = K2 * 2
+    assert A.size(1) == K and B.stride(2) == 1 and K % 8 == 0
+    b32 = B.view(torch.int32) if B.dtype == torch.uint8 else B
+    em = min(sorted_token_ids.numel(), num_valid * block_size_m)
+    n_blocks = triton.cdiv(em, block_size_m)
+    block_n, block_kw, warps = _pick(N, K)
+    c2 = C.view(-1, N)
+    grid = (n_blocks, triton.cdiv(N, block_n))
+    with torch.cuda.device(A.device):
+        _moe_w4a16_gemv_kernel[grid](
+            A, b32, c2, B_scale,
+            topk_weights if topk_weights is not None else A,
+            sorted_token_ids, expert_ids, num_tokens_post_padded,
+            N, K, num_valid,
+            A.stride(0), b32.stride(0), b32.stride(1), c2.stride(0),
+            B_scale.stride(0), B_scale.stride(1),
+            top_k=top_k, GROUP=group_size, BLOCK_SIZE_M=block_size_m,
+            BLOCK_N=block_n, BLOCK_KW=block_kw,
+            MUL_ROUTED_WEIGHT=mul_routed_weight,
+            num_warps=warps, num_stages=1,
+        )
