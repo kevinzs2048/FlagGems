@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import logging
 import os
 
@@ -287,10 +288,25 @@ def _may_transpose(weight, M):
 _HALF_GEMV = os.environ.get("GEMS_LINEAR_HALF_GEMV", "1") == "1"
 
 
-def _half_gemv_config(N, K):
+@functools.lru_cache(maxsize=None)
+def _wide_gpu(device) -> bool:
+    """Radeon 8060S / gfx1151 reports 20 WGPs, the 890M / gfx1150 8."""
+    try:
+        return torch.cuda.get_device_properties(device).multi_processor_count >= 16
+    except Exception:
+        return False
+
+
+def _half_gemv_config(N, K, device=None):
     """bf16/fp16 small-M GEMV tiles (GPU-time sweep on gfx1150, M=1):
     router 256x2048 11.7 -> 5.4 us, shared gate 1x2048 20 -> 2.7 us,
     lm_head 248320x2048 12.41 -> 12.16 ms vs the BLOCK_M-padded dot path."""
+    if device is not None and _wide_gpu(device) and K <= 2048:
+        # gfx1151 sweep (runs/m5_sweep.py bf16, HIP-graph GPU time): whole-row
+        # K tiles, 8 warps.  lm_head 248320x2048 5478 -> 4340 us (234 GB/s),
+        # router 256x2048 21.3 -> 9.3 us.
+        bk = triton.next_power_of_2(K)
+        return (8 if N >= 65536 else 1), bk, 1, 8
     if N >= 65536:
         bn, bk, sk, nw = 8, 256, 1, 4
     elif N < 16:
@@ -437,7 +453,7 @@ def linear(input, weight, bias=None):
         and weight.stride(1) == 1
     ):
         output = _linear_gemv(
-            input_flat, weight, bias, M, K, N, _half_gemv_config(N, K)
+            input_flat, weight, bias, M, K, N, _half_gemv_config(N, K, input.device)
         )
     else:
         output = _linear_dot(input_flat, weight, bias, M, N, K, input.device)

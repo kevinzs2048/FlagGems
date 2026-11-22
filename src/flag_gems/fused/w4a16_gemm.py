@@ -27,6 +27,7 @@ scaled to the activation dtype and fed to ``tl.dot`` (WMMA on RDNA, MFMA on
 CDNA).  Small-N shapes split K across programs; partials are reduced in fp32.
 """
 
+import functools
 import logging
 
 import torch
@@ -259,8 +260,29 @@ def _w4a16_gemv1_kernel(
     tl.store(y_ptr + pid_k * stride_ys + offs_n, acc.to(y_ptr.dtype.element_ty), mask=mask_n)
 
 
-def _pick_gemv1_config(N, K):
+def _wide_gpu(device) -> bool:
+    """Big RDNA3.5 parts (Radeon 8060S / gfx1151: 20 WGPs reported) want a
+    different decode-GEMV table than the 890M (gfx1150: 8 WGPs)."""
+    return _num_cus(device) >= 16
+
+
+def _pick_gemv1_config(N, K, device=None):
     KW = K // 8
+    if device is not None and _wide_gpu(device):
+        # gfx1151 sweep (runs/m5_sweep.py, HIP-graph GPU time, MALL-cold):
+        # one program reads whole rows (<= 512 words = 2 KB).
+        #   8192x2048 51.3 -> 45.1 us (210 GB/s), 2048x4096 39.8 -> 24.0 us,
+        #   512x2048 7.5 -> 5.1 us, 2048x512 5.9 -> 4.7 us.
+        block_kw = min(512, KW)
+        while KW % block_kw:
+            block_kw //= 2
+        if N >= 4096:
+            return dict(BLOCK_N=8, BLOCK_KW=block_kw, SPLIT_K=1, num_warps=4)
+        if K >= 4096:
+            return dict(BLOCK_N=4, BLOCK_KW=block_kw, SPLIT_K=1, num_warps=4)
+        if K >= 1024:
+            return dict(BLOCK_N=1, BLOCK_KW=block_kw, SPLIT_K=1, num_warps=1)
+        return dict(BLOCK_N=2, BLOCK_KW=block_kw, SPLIT_K=1, num_warps=1)
     block_kw = min(256, KW)
     while KW % block_kw:
         block_kw //= 2
@@ -290,6 +312,7 @@ def _pick_gemv_config(M, N, K):
                 SPLIT_K=split_k, num_warps=warps, num_stages=1)
 
 
+@functools.lru_cache(maxsize=None)
 def _num_cus(device) -> int:
     try:
         return torch.cuda.get_device_properties(device).multi_processor_count
@@ -310,6 +333,16 @@ def _pick_config(M, N, K, group, device):
         block_k = 128 if K % 128 == 0 else group
         return dict(BLOCK_M=16, BLOCK_N=32, BLOCK_K=block_k, SPLIT_K=1, GROUP_M=1,
                     num_warps=2, num_stages=1)
+    if M >= 512 and _wide_gpu(device):
+        # gfx1151 sweep (runs/m5_gemm_sweep.py, M=1024): 8-warp 256-row tiles.
+        #   8192x2048 17.9 -> 22.3 TF, 2048x4096 14.3 -> 21.1 TF,
+        #   512x2048 12.3 -> 18.3 TF (128x64x64).
+        if N >= 2048 and K % 32 == 0:
+            return dict(BLOCK_M=256, BLOCK_N=128, BLOCK_K=32, SPLIT_K=1, GROUP_M=8,
+                        num_warps=8, num_stages=1, FAST_DEQ=True)
+        if K % 64 == 0:
+            return dict(BLOCK_M=128, BLOCK_N=64, BLOCK_K=64, SPLIT_K=1, GROUP_M=8,
+                        num_warps=8, num_stages=1, FAST_DEQ=False)
     if M <= 64:
         block_m, block_n, block_k = 32, 64, 64
     elif M < 512:
@@ -380,8 +413,13 @@ def _w4a16_gemv(x, w_q, w_s, group_size, bias=None, config=None):
     N = w_q.shape[0]
     # v3 (contiguous x) wins on the large shapes; small ones keep the gather
     # kernel (e.g. 64x2048: 3.2 vs 12.3 us, 2048x512: 12.1 vs 20.6 us).
-    if M == 1 and config is None and x.stride(1) == 1 and (N >= 4096 or K >= 4096):
-        cfg = _pick_gemv1_config(N, K)
+    if (
+        M == 1
+        and config is None
+        and x.stride(1) == 1
+        and (N >= 4096 or K >= 4096 or _wide_gpu(x.device))
+    ):
+        cfg = _pick_gemv1_config(N, K, x.device)
         y = torch.empty((1, N), dtype=x.dtype, device=x.device)
         grid = (triton.cdiv(N, cfg["BLOCK_N"]), 1)
         with torch.cuda.device(x.device):
