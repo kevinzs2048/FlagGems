@@ -38,15 +38,27 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _dequant_tile(q, s_rows, k0, mask_n, dtype: tl.constexpr, GROUP: tl.constexpr,
-                  BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, FAST_DEQ: tl.constexpr):
-    """[BLOCK_N, BLOCK_K/8, 8] nibbles -> scaled [BLOCK_N, BLOCK_K] weight tile.
+def _load_tile_scales(s_rows, k0, mask_n, GROUP: tl.constexpr, BLOCK_K: tl.constexpr):
+    """Scales of the K tile starting at ``k0`` (a multiple of BLOCK_K).
 
-    ``k0`` is the tile's first K index (a multiple of BLOCK_K).  BLOCK_K and
-    GROUP are powers of two, so a tile either spans whole groups
-    (GROUP <= BLOCK_K) or sits inside one group (GROUP > BLOCK_K, e.g. G128
-    with the 32/64-deep prefill tiles) and then needs a single scale per row.
+    BLOCK_K and GROUP are powers of two, so a tile either spans whole groups
+    (GROUP <= BLOCK_K: [BN, BLOCK_K // GROUP], the original code path) or sits
+    strictly inside one group (GROUP > BLOCK_K, e.g. G128 with the 32/64-deep prefill tiles: [BN, 1]).
+    Issued before the nibble unpack (as the original inline load was) so it
+    overlaps with the weight load; issuing it after costs 11-17% at M=1024.
     """
+    if GROUP > BLOCK_K:
+        return tl.load(s_rows + k0 // GROUP, mask=mask_n[:, None], other=0.0)
+    else:
+        BKG: tl.constexpr = BLOCK_K // GROUP
+        return tl.load(s_rows + (k0 // GROUP + tl.arange(0, BKG))[None, :],
+                       mask=mask_n[:, None], other=0.0)
+
+
+@triton.jit
+def _dequant_tile(q, s, dtype: tl.constexpr, GROUP: tl.constexpr,
+                  BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, FAST_DEQ: tl.constexpr):
+    """[BLOCK_N, BLOCK_K/8, 8] nibbles + _load_tile_scales -> [BLOCK_N, BLOCK_K]."""
     if FAST_DEQ:
         # int4 -> bf16/fp16 by OR-ing the nibble into the mantissa of a
         # power-of-two constant (bf16 0x4300 = 128, fp16 0x6400 = 1024):
@@ -58,16 +70,13 @@ def _dequant_tile(q, s_rows, k0, mask_n, dtype: tl.constexpr, GROUP: tl.constexp
         qf = qf.to(dtype)
     else:
         qf = (q - 8).to(tl.float32)
-    if GROUP >= BLOCK_K:
-        s = tl.load(s_rows + k0 // GROUP, mask=mask_n[:, None], other=0.0)  # [BN, 1]
+    if GROUP > BLOCK_K:
         if FAST_DEQ:
             w = tl.reshape(qf, (BLOCK_N, BLOCK_K)) * s.to(dtype)
         else:
             w = (tl.reshape(qf, (BLOCK_N, BLOCK_K)) * s.to(tl.float32)).to(dtype)
     else:
         BKG: tl.constexpr = BLOCK_K // GROUP
-        s = tl.load(s_rows + (k0 // GROUP + tl.arange(0, BKG))[None, :],
-                    mask=mask_n[:, None], other=0.0)  # [BN, BKG]
         qf = tl.reshape(qf, (BLOCK_N, BKG, GROUP))
         if FAST_DEQ:
             w = tl.reshape(qf * s.to(dtype)[:, :, None], (BLOCK_N, BLOCK_K))
@@ -136,9 +145,10 @@ def _w4a16_gemm_kernel(
             mask=mask_n[:, None],
             other=0,
         )
+        s = _load_tile_scales(s_ptr + offs_n[:, None] * stride_sn, k_start + k0, mask_n,
+                              GROUP, BLOCK_K)
         q = (wq[:, :, None] >> (offs_i * 4)[None, None, :]) & 0xF  # [BN, BKW, 8]
-        w = _dequant_tile(q, s_ptr + offs_n[:, None] * stride_sn, k_start + k0, mask_n,
-                          x.dtype, GROUP, BLOCK_N, BLOCK_K, FAST_DEQ)
+        w = _dequant_tile(q, s, x.dtype, GROUP, BLOCK_N, BLOCK_K, FAST_DEQ)
         acc += tl.dot(x, tl.trans(w))
 
     y_ptrs = y_ptr + pid_k * stride_ys + offs_m[:, None] * stride_ym + offs_n[None, :]

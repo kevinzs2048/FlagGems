@@ -31,7 +31,12 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.fused.w4a16_gemm import _dequant_tile, _dot_words, _x8_columns
+from flag_gems.fused.w4a16_gemm import (
+    _dequant_tile,
+    _dot_words,
+    _load_tile_scales,
+    _x8_columns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -214,8 +219,9 @@ def _moe_w4a16_tiled_kernel(
     for k0 in range(0, K, BLOCK_K):
         a = tl.load(a_rows + k0 + offs_k[None, :], mask=tmask[:, None], other=0.0)
         wq = tl.load(w_rows + (k0 // 8 + offs_w)[None, :], mask=nmask[:, None], other=0)
+        s = _load_tile_scales(s_rows, k0, nmask, GROUP, BLOCK_K)
         q = (wq[:, :, None] >> (offs_i * 4)[None, None, :]) & 0xF
-        w = _dequant_tile(q, s_rows, k0, nmask, a.dtype, GROUP, BLOCK_N, BLOCK_K, FAST_DEQ)
+        w = _dequant_tile(q, s, a.dtype, GROUP, BLOCK_N, BLOCK_K, FAST_DEQ)
         acc += tl.dot(a, tl.trans(w))
     if MUL_ROUTED_WEIGHT:
         rw = tl.load(tw_ptr + tok, mask=tmask, other=0.0).to(tl.float32)
