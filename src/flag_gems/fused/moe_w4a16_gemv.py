@@ -31,7 +31,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.fused.w4a16_gemm import _dot_words, _x8_columns
+from flag_gems.fused.w4a16_gemm import _dequant_tile, _dot_words, _x8_columns
 
 logger = logging.getLogger(__name__)
 
@@ -67,10 +67,17 @@ def _moe_w4a16_gemv_kernel(
     if blk * BLOCK_SIZE_M >= tl.load(ntpp_ptr):
         return
     expert = tl.load(expert_ids_ptr + blk).to(tl.int64)
-    if expert < 0:
-        return
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = offs_n < N
+    if expert < 0:
+        # expert not on this rank (EP): its rows must read as zero in the
+        # top-k sum, same as vLLM's write_zeros_to_output
+        for r in range(BLOCK_SIZE_M):
+            tok = tl.load(sorted_ptr + blk * BLOCK_SIZE_M + r)
+            if tok < num_valid:
+                tl.store(c_ptr + tok.to(tl.int64) * stride_cm + offs_n,
+                         tl.zeros((BLOCK_N,), dtype=c_ptr.dtype.element_ty), mask=mask_n)
+        return
     offs_w = tl.arange(0, BLOCK_KW)
     KW = K // 8
     WPG: tl.constexpr = GROUP // 8
@@ -95,18 +102,23 @@ def _moe_w4a16_gemv_kernel(
                      acc.to(c_ptr.dtype.element_ty), mask=mask_n)
 
 
+def _pow2_divisor(n, cap):
+    """Largest power of two <= cap that divides n (the K loops have no mask,
+    so the word tile must divide K // 8 exactly)."""
+    b = 1
+    while b * 2 <= cap and n % (b * 2) == 0:
+        b *= 2
+    return b
+
+
 def _pick(N, K):
     """gfx1150 sweep (GPU time, M=1, top-8): long rows -> 8 rows x whole K,
     1 warp (w13 2048: 64 GB/s); short rows (K<=512) -> 64 rows x 32 words,
     2 warps (w2 512: 46 -> 69 GB/s)."""
     KW = K // 8
     if KW <= 64:
-        block_kw = min(32, KW)
-        return 64, block_kw, 2
-    block_kw = min(256, KW)
-    while KW % block_kw:
-        block_kw //= 2
-    return 8, block_kw, 1
+        return 64, _pow2_divisor(KW, 32), 2
+    return 8, _pow2_divisor(KW, 256), 1
 
 
 def invoke_fused_moe_wna16_gemv(
@@ -119,7 +131,9 @@ def invoke_fused_moe_wna16_gemv(
     num_valid = M * top_k  # == topk_ids.numel() for this launch
     E, N, K2 = B.shape
     K = K2 * 2
-    assert A.size(1) == K and B.stride(2) == 1 and K % 8 == 0
+    # the kernel reads x rows as contiguous 8-element runs (_x8_columns)
+    assert A.size(1) == K and A.stride(1) == 1 and B.stride(2) == 1
+    assert K % 8 == 0 and K % group_size == 0
     b32 = B.view(torch.int32) if B.dtype == torch.uint8 else B
     em = min(sorted_token_ids.numel(), num_valid * block_size_m)
     n_blocks = triton.cdiv(em, block_size_m)
@@ -178,18 +192,20 @@ def _moe_w4a16_tiled_kernel(
     if pid_m * BLOCK_SIZE_M >= tl.load(ntpp_ptr):
         return
     expert = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
-    if expert < 0:
-        return
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     tok = tl.load(sorted_ptr + offs_m)
     tmask = tok < num_valid
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     nmask = offs_n < N
+    if expert < 0:
+        # expert not on this rank (EP): write zeros like vLLM's kernel
+        tl.store(c_ptr + tok.to(tl.int64)[:, None] * stride_cm + offs_n[None, :],
+                 tl.zeros((BLOCK_SIZE_M, BLOCK_N), dtype=c_ptr.dtype.element_ty),
+                 mask=tmask[:, None] & nmask[None, :])
+        return
     BKW: tl.constexpr = BLOCK_K // 8
-    BKG: tl.constexpr = BLOCK_K // GROUP
     offs_k = tl.arange(0, BLOCK_K)
     offs_w = tl.arange(0, BKW)
-    offs_g = tl.arange(0, BKG)
     offs_i = tl.arange(0, 8)
     a_rows = a_ptr + (tok // top_k).to(tl.int64)[:, None] * stride_am
     w_rows = b_ptr + expert * stride_be + offs_n[:, None] * stride_bn
@@ -198,19 +214,8 @@ def _moe_w4a16_tiled_kernel(
     for k0 in range(0, K, BLOCK_K):
         a = tl.load(a_rows + k0 + offs_k[None, :], mask=tmask[:, None], other=0.0)
         wq = tl.load(w_rows + (k0 // 8 + offs_w)[None, :], mask=nmask[:, None], other=0)
-        s = tl.load(s_rows + (k0 // GROUP + offs_g)[None, :], mask=nmask[:, None],
-                    other=0.0).to(tl.float32)
         q = (wq[:, :, None] >> (offs_i * 4)[None, None, :]) & 0xF
-        if FAST_DEQ:
-            if a.dtype == tl.bfloat16:
-                qf = (q | 0x4300).to(tl.int16).to(tl.bfloat16, bitcast=True) - 136.0
-            else:
-                qf = (q | 0x6400).to(tl.int16).to(tl.float16, bitcast=True) - 1032.0
-            qf = tl.reshape(qf.to(a.dtype), (BLOCK_N, BKG, GROUP))
-            w = tl.reshape(qf * s.to(a.dtype)[:, :, None], (BLOCK_N, BLOCK_K))
-        else:
-            q = tl.reshape((q - 8).to(tl.float32), (BLOCK_N, BKG, GROUP))
-            w = tl.reshape(q * s[:, :, None], (BLOCK_N, BLOCK_K)).to(a.dtype)
+        w = _dequant_tile(q, s_rows, k0, nmask, a.dtype, GROUP, BLOCK_N, BLOCK_K, FAST_DEQ)
         acc += tl.dot(a, tl.trans(w))
     if MUL_ROUTED_WEIGHT:
         rw = tl.load(tw_ptr + tok, mask=tmask, other=0.0).to(tl.float32)
@@ -238,6 +243,8 @@ def invoke_fused_moe_wna16_tiled_v2(
     block_k = cfg.get("BLOCK_K", 32 if K % 64 else 64)
     warps = cfg.get("num_warps", 4)
     stages = cfg.get("num_stages", 1)
+    # no K mask in the kernel: K must tile exactly (and groups must too)
+    assert A.stride(1) == 1 and K % block_k == 0 and K % group_size == 0, (K, block_k)
     c2 = C.view(-1, N)
     grid = (triton.cdiv(em, block_size_m) * triton.cdiv(N, block_n),)
     with torch.cuda.device(A.device):

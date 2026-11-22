@@ -288,13 +288,11 @@ def _may_transpose(weight, M):
 _HALF_GEMV = os.environ.get("GEMS_LINEAR_HALF_GEMV", "1") == "1"
 
 
-@functools.lru_cache(maxsize=None)
 def _wide_gpu(device) -> bool:
-    """Radeon 8060S / gfx1151 reports 20 WGPs, the 890M / gfx1150 8."""
-    try:
-        return torch.cuda.get_device_properties(device).multi_processor_count >= 16
-    except Exception:
-        return False
+    """gfx1151 (Radeon 8060S) only; one gate shared with the W4A16 tables."""
+    from flag_gems.fused.w4a16_gemm import _wide_gpu as wide
+
+    return wide(device)
 
 
 def _half_gemv_config(N, K, device=None):

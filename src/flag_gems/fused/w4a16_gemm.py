@@ -38,6 +38,45 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
+def _dequant_tile(q, s_rows, k0, mask_n, dtype: tl.constexpr, GROUP: tl.constexpr,
+                  BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, FAST_DEQ: tl.constexpr):
+    """[BLOCK_N, BLOCK_K/8, 8] nibbles -> scaled [BLOCK_N, BLOCK_K] weight tile.
+
+    ``k0`` is the tile's first K index (a multiple of BLOCK_K).  BLOCK_K and
+    GROUP are powers of two, so a tile either spans whole groups
+    (GROUP <= BLOCK_K) or sits inside one group (GROUP > BLOCK_K, e.g. G128
+    with the 32/64-deep prefill tiles) and then needs a single scale per row.
+    """
+    if FAST_DEQ:
+        # int4 -> bf16/fp16 by OR-ing the nibble into the mantissa of a
+        # power-of-two constant (bf16 0x4300 = 128, fp16 0x6400 = 1024):
+        # gives MAGIC + q exactly, no int->float conversion and no fp32.
+        if dtype == tl.bfloat16:
+            qf = (q | 0x4300).to(tl.int16).to(tl.bfloat16, bitcast=True) - 136.0
+        else:
+            qf = (q | 0x6400).to(tl.int16).to(tl.float16, bitcast=True) - 1032.0
+        qf = qf.to(dtype)
+    else:
+        qf = (q - 8).to(tl.float32)
+    if GROUP >= BLOCK_K:
+        s = tl.load(s_rows + k0 // GROUP, mask=mask_n[:, None], other=0.0)  # [BN, 1]
+        if FAST_DEQ:
+            w = tl.reshape(qf, (BLOCK_N, BLOCK_K)) * s.to(dtype)
+        else:
+            w = (tl.reshape(qf, (BLOCK_N, BLOCK_K)) * s.to(tl.float32)).to(dtype)
+    else:
+        BKG: tl.constexpr = BLOCK_K // GROUP
+        s = tl.load(s_rows + (k0 // GROUP + tl.arange(0, BKG))[None, :],
+                    mask=mask_n[:, None], other=0.0)  # [BN, BKG]
+        qf = tl.reshape(qf, (BLOCK_N, BKG, GROUP))
+        if FAST_DEQ:
+            w = tl.reshape(qf * s.to(dtype)[:, :, None], (BLOCK_N, BLOCK_K))
+        else:
+            w = tl.reshape(qf * s.to(tl.float32)[:, :, None], (BLOCK_N, BLOCK_K)).to(dtype)
+    return w
+
+
+@triton.jit
 def _w4a16_gemm_kernel(
     x_ptr,
     w_ptr,
@@ -81,9 +120,7 @@ def _w4a16_gemm_kernel(
     k_start = pid_k * k_per_split
 
     BKW: tl.constexpr = BLOCK_K // 8
-    BKG: tl.constexpr = BLOCK_K // GROUP
     offs_w = tl.arange(0, BKW)
-    offs_g = tl.arange(0, BKG)
     offs_i = tl.arange(0, 8)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k0 in range(0, k_per_split, BLOCK_K):
@@ -99,25 +136,9 @@ def _w4a16_gemm_kernel(
             mask=mask_n[:, None],
             other=0,
         )
-        s = tl.load(
-            s_ptr + offs_n[:, None] * stride_sn + ((k_start + k0) // GROUP + offs_g)[None, :],
-            mask=mask_n[:, None],
-            other=0.0,
-        ).to(tl.float32)
         q = (wq[:, :, None] >> (offs_i * 4)[None, None, :]) & 0xF  # [BN, BKW, 8]
-        if FAST_DEQ:
-            # int4 -> bf16/fp16 by OR-ing the nibble into the mantissa of a
-            # power-of-two constant (bf16 0x4300 = 128, fp16 0x6400 = 1024):
-            # gives MAGIC + q exactly, no int->float conversion and no fp32.
-            if x.dtype == tl.bfloat16:
-                qf = (q | 0x4300).to(tl.int16).to(tl.bfloat16, bitcast=True) - 136.0
-            else:
-                qf = (q | 0x6400).to(tl.int16).to(tl.float16, bitcast=True) - 1032.0
-            qf = tl.reshape(qf.to(x.dtype), (BLOCK_N, BKG, GROUP))
-            w = tl.reshape(qf * s.to(x.dtype)[:, :, None], (BLOCK_N, BLOCK_K))
-        else:
-            q = tl.reshape((q - 8).to(tl.float32), (BLOCK_N, BKG, GROUP))
-            w = tl.reshape(q * s[:, :, None], (BLOCK_N, BLOCK_K)).to(x.dtype)
+        w = _dequant_tile(q, s_ptr + offs_n[:, None] * stride_sn, k_start + k0, mask_n,
+                          x.dtype, GROUP, BLOCK_N, BLOCK_K, FAST_DEQ)
         acc += tl.dot(x, tl.trans(w))
 
     y_ptrs = y_ptr + pid_k * stride_ys + offs_m[:, None] * stride_ym + offs_n[None, :]
@@ -260,10 +281,21 @@ def _w4a16_gemv1_kernel(
     tl.store(y_ptr + pid_k * stride_ys + offs_n, acc.to(y_ptr.dtype.element_ty), mask=mask_n)
 
 
+@functools.lru_cache(maxsize=None)
 def _wide_gpu(device) -> bool:
-    """Big RDNA3.5 parts (Radeon 8060S / gfx1151: 20 WGPs reported) want a
-    different decode-GEMV table than the 890M (gfx1150: 8 WGPs)."""
-    return _num_cus(device) >= 16
+    """Big RDNA3.5 iGPUs (Radeon 8060S / gfx1151: 20 WGPs reported) want a
+    different decode-GEMV / prefill-GEMM table than the 890M (gfx1150: 8 WGPs).
+
+    The tables were swept on gfx1151 only, so the gate is the architecture,
+    not the unit count: CDNA (gfx9xx) and NVIDIA keep the default tables.
+    Any query failure answers False (default tables), same as ``linear``.
+    """
+    try:
+        props = torch.cuda.get_device_properties(device)
+        arch = getattr(props, "gcnArchName", "") or ""
+        return arch.split(":")[0] == "gfx1151"
+    except Exception:
+        return False
 
 
 def _pick_gemv1_config(N, K, device=None):
@@ -312,17 +344,8 @@ def _pick_gemv_config(M, N, K):
                 SPLIT_K=split_k, num_warps=warps, num_stages=1)
 
 
-@functools.lru_cache(maxsize=None)
-def _num_cus(device) -> int:
-    try:
-        return torch.cuda.get_device_properties(device).multi_processor_count
-    except Exception:
-        return 16
-
-
 def _pick_config(M, N, K, group, device):
     """Static heuristics tuned on gfx1150 (16 CUs, wave32, 64 KB LDS)."""
-    cus = _num_cus(device)
     if M <= 16:
         # gfx1150 sweep (M=8/16): 16x32x128, 2 warps ~29 GB/s on 12288x2048
         # (the previous 16x64x64/4 warps ran at 8-10 GB/s); small-N/large-K
