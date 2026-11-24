@@ -357,7 +357,7 @@ def test_arm_reduced_team_subprocess(native, raw, actual_limit):
             "-k",
             (
                 "g32_linear_and_raw or conv_prefill_state_and_empty_ranges "
-                "or conv_update_triton_state_and_tail"
+                "or conv_update_triton_state_and_tail or moe_prefill_preselected"
             ),
         ],
         env=environment,
@@ -624,6 +624,57 @@ def test_arm_moe_router_ties_and_fusion(
             assert torch.equal(
                 value, getattr(native("w4a8_g32", raw=True), name)(*args)
             )
+
+
+@pytest.mark.parametrize("rows,experts,top", [(2, 8, 3), (33, 16, 8), (512, 160, 16)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_arm_moe_prefill_preselected(native, raw, rows, experts, top, dtype):
+    torch.manual_seed(1305 + rows)
+    h, inter = 64, 32
+
+    def pack(n, k):
+        weight = torch.randint(0, 16, (n, k), dtype=torch.uint8)
+        codes = weight[:, ::2] | (weight[:, 1::2] << 4)
+        scales = (torch.rand(n, k // 32) * 0.01 + 0.001).bfloat16()
+        return torch.ops.aten._dyn_quant_pack_4bit_weight(codes, scales, None, 32, k, n)
+
+    w1 = torch.stack([pack(2 * inter, h) for _ in range(experts)])
+    w2 = torch.stack([pack(h, inter) for _ in range(experts)])
+    x = torch.randn(rows, h, dtype=dtype)
+    scores = torch.randn(rows, experts).sigmoid()
+    ids = (scores + torch.linspace(-0.2, 0.2, experts)).topk(top, sorted=False).indices
+    gates = scores.gather(1, ids)
+    gates = (gates / gates.sum(-1, keepdim=True)).contiguous()
+    expected = torch.zeros(rows, h)
+    for expert in range(experts):
+        token, slot = (ids == expert).nonzero(as_tuple=True)
+        if not token.numel():
+            continue
+        gu = torch.ops.aten._dyn_quant_matmul_4bit(
+            x.float()[token], w1[expert], 32, h, 2 * inter
+        )
+        act = torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:]
+        value = torch.ops.aten._dyn_quant_matmul_4bit(act, w2[expert], 32, inter, h)
+        expected.index_add_(0, token, value * gates[token, slot, None])
+    args = [x, ids, gates, w1, w2, h, inter, 32]
+    actual = native("w4a8_g32").moe_prefill(*args)
+    torch.testing.assert_close(actual, expected.to(dtype), rtol=0.01, atol=0.001)
+    assert torch.equal(actual, native("w4a8_g32", raw=True).moe_prefill(*args))
+    invalid = ids.clone()
+    invalid[0, 0] = experts
+    with pytest.raises(RuntimeError, match="Expert ID out of range"):
+        native("w4a8_g32").moe_prefill(x, invalid, gates, w1, w2, h, inter, 32)
+    if rows == 2:
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            fake_args = [torch.empty(t.shape, dtype=t.dtype) for t in args[:5]]
+            for operation in (
+                torch.ops.flag_gems_arm_g32.moe_prefill.default,
+                torch.ops.flag_gems_arm_g32.moe_prefill.raw,
+            ):
+                fake_output = operation(*fake_args, h, inter, 32)
+                assert fake_output.shape == x.shape and fake_output.dtype == dtype
 
 
 def test_arm_raw_errors_do_not_poison_entry(native, raw):

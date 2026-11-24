@@ -58,6 +58,10 @@ def _moe_decode(input, ids, gates, w1, w2, h, *args):
     return input.new_empty((1, h), dtype=torch.float32)
 
 
+def _moe_selected(input, ids, gates, w1, w2, h, *args):
+    return input.new_empty((input.shape[0], h), dtype=input.dtype)
+
+
 def register_arm_fake_kernels():
     """Register schemas present in the currently loaded optional library."""
     groups = {
@@ -67,6 +71,7 @@ def register_arm_fake_kernels():
         "flag_gems_arm_g32": {
             "linear": _linear,
             "moe_decode": _moe_decode,
+            "moe_prefill": _moe_selected,
             **{
                 name: _moe
                 for name in (

@@ -149,6 +149,22 @@ are explicit library-location overrides, not model adapters or JIT sources.
 
 ## Native and CPU TLE entries
 
+G32 `moe_prefill` / `moe_prefill.raw` accept preselected CPU INT64 expert IDs
+and FP32 weights shaped `[tokens, top_k]`, plus the existing packed expert
+weights. Routing stays with the caller: this entry does not replace sigmoid
+with softmax or apply a correction bias again. It reuses the installed ATen
+dynamic INT4 expert GEMMs. Input gathering is local to each expert job; output
+weighting is combined with the partial-result store, followed by a token-parallel
+Neon reduction in ascending expert order. Balanced jobs reuse the existing
+work queue, with nested ATen parallelism disabled. The full FP32 partial-result
+buffer remains; this is not a zero-workspace implementation. Existing
+logit-routing entry points and their softmax semantics are unchanged.
+
+The `.raw` overload enters the same compute plan through one cached CPU Triton
+Raw call, rather than compiling a separate Triton GEMM for each expert. This
+path still depends on the installed Torch/KAI arithmetic and packed-weight ABI.
+Rebuild the native bundle before using the new entry.
+
 ```python
 from flag_gems.runtime.backend._arm.fused import arm_native_ops
 

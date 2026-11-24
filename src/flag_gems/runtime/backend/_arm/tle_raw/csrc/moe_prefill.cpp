@@ -27,7 +27,9 @@ at::Tensor moe_prefill_impl(const at::Tensor& input,
                             int64_t top,
                             bool renormalize,
                             bool fused_activation,
-                            int dynamic_mode = 0) {
+                            int dynamic_mode = 0,
+                            const at::Tensor& selected_ids = {},
+                            const at::Tensor& selected_gates = {}) {
   TORCH_CHECK(input.device().is_cpu() && input.dim() == 2 && input.size(1) == h &&
                   (input.scalar_type() == at::kFloat || input.scalar_type() == at::kBFloat16),
               "Expected CPU FP32/BF16 [T,H]");
@@ -36,19 +38,34 @@ at::Tensor moe_prefill_impl(const at::Tensor& input,
                   w1.dim() == 2 && w2.dim() == 2 && w1.size(0) == w2.size(0),
               "Invalid packed expert tensors");
   const int64_t tokens = input.size(0), experts = w1.size(0), routes = tokens * top;
-  TORCH_CHECK(tokens > 0 && top > 0 && top <= experts && logits.device().is_cpu() &&
-                  logits.sizes() == at::IntArrayRef({tokens, experts}),
-              "Invalid routing dimensions");
-  auto selected = at::topk(logits, top, -1, true, false);
-  auto values = std::get<0>(selected), ids = std::get<1>(selected).contiguous();
-  auto gates = (renormalize ? at::softmax(values, -1) : at::exp(values - at::logsumexp(logits, {-1}, true)))
-                   .to(at::kFloat)
-                   .contiguous();
+  TORCH_CHECK(tokens > 0 && top > 0 && top <= experts, "Invalid routing dimensions");
+  at::Tensor ids, gates;
+  if (selected_ids.defined()) {
+    TORCH_CHECK(selected_ids.device().is_cpu() && selected_ids.scalar_type() == at::kLong &&
+                    selected_ids.sizes() == at::IntArrayRef({tokens, top}) &&
+                    selected_gates.device().is_cpu() && selected_gates.scalar_type() == at::kFloat &&
+                    selected_gates.sizes() == selected_ids.sizes(),
+                "Expected preselected INT64 ids and FP32 weights [T,top]");
+    ids = selected_ids.contiguous();
+    gates = selected_gates.contiguous();
+  } else {
+    TORCH_CHECK(logits.device().is_cpu() && logits.sizes() == at::IntArrayRef({tokens, experts}),
+                "Invalid routing dimensions");
+    auto selected = at::topk(logits, top, -1, true, false);
+    auto values = std::get<0>(selected);
+    ids = std::get<1>(selected).contiguous();
+    gates = (renormalize ? at::softmax(values, -1) : at::exp(values - at::logsumexp(logits, {-1}, true)))
+                .to(at::kFloat)
+                .contiguous();
+  }
   auto x = input.to(at::kFloat).contiguous();
   const auto* id = ids.const_data_ptr<int64_t>();
   const auto* g = gates.const_data_ptr<float>();
   std::vector<int64_t> offsets(experts + 1, 0), cursor(experts, 0), positions(routes);
-  for (int64_t i = 0; i < routes; ++i) ++offsets[id[i] + 1];
+  for (int64_t i = 0; i < routes; ++i) {
+    TORCH_CHECK(id[i] >= 0 && id[i] < experts, "Expert ID out of range");
+    ++offsets[id[i] + 1];
+  }
   for (int64_t e = 0; e < experts; ++e) offsets[e + 1] += offsets[e];
   auto token_ids = at::empty({routes}, ids.options());
   auto expert_gates = at::empty({routes}, gates.options());
@@ -64,7 +81,9 @@ at::Tensor moe_prefill_impl(const at::Tensor& input,
     // Positions are in ascending expert order, matching original index_add.
     std::sort(positions.begin() + t * top, positions.begin() + (t + 1) * top);
   }
-  auto gathered = x.index_select(0, token_ids);
+  // Preselected routing uses job-local gathers: do not retain [T*top,H]
+  // expanded FP32 input for the whole layer. Legacy entry points are unchanged.
+  auto gathered = selected_ids.defined() ? at::Tensor() : x.index_select(0, token_ids);
   auto partial = at::empty({routes, h}, x.options());
   const int team = (at::in_parallel_region() || omp_in_parallel()) ? 1 : at::get_num_threads();
   int64_t active_experts = 0;
@@ -84,7 +103,16 @@ at::Tensor moe_prefill_impl(const at::Tensor& input,
   const bool dynamic_jobs =
       (dynamic_mode == 2 && active_experts >= 4 * team) || (dynamic_mode == 4 && tile_jobs > 4 * team);
   auto run_expert = [&](int64_t e, int64_t start, int64_t count) {
-    auto expert_input = gathered.narrow(0, start, count);
+    at::Tensor expert_input;
+    if (selected_ids.defined()) {
+      expert_input = at::empty({count, h}, x.options());
+      auto* destination = expert_input.data_ptr<float>();
+      const auto* source = x.const_data_ptr<float>();
+      for (int64_t row = 0; row < count; ++row)
+        std::memcpy(destination + row * h, source + tid[start + row] * h, h * sizeof(float));
+    } else {
+      expert_input = gathered.narrow(0, start, count);
+    }
     auto gu = at::_ops::_dyn_quant_matmul_4bit::call(expert_input, w1[e], 32, h, 2 * inter);
     auto act =
         fused_activation ? silu_mul(gu) : at::silu(gu.narrow(1, 0, inter)).mul_(gu.narrow(1, inter, inter));
@@ -174,6 +202,29 @@ at::Tensor moe_prefill_impl(const at::Tensor& input,
   });
   return output.to(input.scalar_type());
 }
+at::Tensor moe_prefill(const at::Tensor& input,
+                       const at::Tensor& ids,
+                       const at::Tensor& gates,
+                       const at::Tensor& w1,
+                       const at::Tensor& w2,
+                       int64_t h,
+                       int64_t inter,
+                       int64_t group) {
+  TORCH_CHECK(group == 32 && ids.dim() == 2, "Expected G32 preselected routing");
+  // Router semantics remain with the caller (e.g. sigmoid with correction
+  // bias). Reuse the existing ordered reduction without substituting softmax.
+  return moe_prefill_impl(input, {}, w1, w2, h, inter, ids.size(1), false, false, 4, ids, gates);
+}
+at::Tensor moe_prefill_raw(const at::Tensor& input,
+                           const at::Tensor& ids,
+                           const at::Tensor& gates,
+                           const at::Tensor& w1,
+                           const at::Tensor& w2,
+                           int64_t h,
+                           int64_t inter,
+                           int64_t group) {
+  return flag_gems::arm::invoke_raw([&] { return moe_prefill(input, ids, gates, w1, w2, h, inter, group); });
+}
 at::Tensor moe_prefill_routed(const at::Tensor& x,
                               const at::Tensor& logits,
                               const at::Tensor& w1,
@@ -262,6 +313,12 @@ at::Tensor moe_prefill_balanced_raw(const at::Tensor& x,
 }  // namespace
 TORCH_LIBRARY_FRAGMENT(flag_gems_arm_g32, m) {
   m.def(
+      "moe_prefill(Tensor input, Tensor ids, Tensor gates, Tensor w1, Tensor w2, int h, int inter, int "
+      "group) -> Tensor");
+  m.def(
+      "moe_prefill.raw(Tensor input, Tensor ids, Tensor gates, Tensor w1, Tensor w2, int h, int inter, int "
+      "group) -> Tensor");
+  m.def(
       "moe_prefill_routed(Tensor input, Tensor logits, Tensor w1, Tensor w2, int h, int inter, int top, bool "
       "renormalize) -> Tensor");
   m.def(
@@ -287,6 +344,8 @@ TORCH_LIBRARY_FRAGMENT(flag_gems_arm_g32, m) {
       "top, bool renormalize) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(flag_gems_arm_g32, CPU, m) {
+  m.impl("moe_prefill", moe_prefill);
+  m.impl("moe_prefill.raw", moe_prefill_raw);
   m.impl("moe_prefill_routed", moe_prefill_routed);
   m.impl("moe_prefill_routed.raw", moe_prefill_routed_raw);
   m.impl("moe_prefill_fused", moe_prefill_fused);
