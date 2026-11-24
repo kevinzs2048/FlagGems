@@ -295,11 +295,44 @@ def test_arm_g32_linear_and_raw(native, raw, rows, n, split, monkeypatch):
     torch.testing.assert_close(out, expected, rtol=2e-4, atol=2e-5)
     assert torch.equal(out, native("w4a8_g32", raw=True).linear(*args))
 
+    if split:
+        canonical = ops.pack(w, scale, 0)[0]
+        before = canonical.clone()
+        shared_args = [x, canonical, *args[2:], True]
+        assert torch.equal(out, ops.linear(*shared_args))
+        assert torch.equal(out, native("w4a8_g32", raw=True).linear(*shared_args))
+        assert torch.equal(before, canonical)
+
     if 0 < split < n and platform.system() == "Darwin":
         monkeypatch.setenv("FLAGGEMS_ARM_APPLE_18CPU_CLUSTER_POLICY", "1")
         cluster_args = [*args[:-1], -1]
         assert torch.equal(out, ops.linear(*cluster_args))
         assert torch.equal(out, native("w4a8_g32", raw=True).linear(*cluster_args))
+
+
+@pytest.mark.parametrize("rows", [32, 512])
+@pytest.mark.parametrize(
+    "n,k,split", [(8704, 2048, 4352), (16384, 2048, 8192), (2048, 8192, 1024)]
+)
+def test_arm_g32_shared_rhs_model_shapes(native, raw, rows, n, k, split):
+    torch.manual_seed(419 + rows)
+    ops = native("w4a8_g32")
+    x = torch.randn(rows, k)
+    weight = torch.randint(-8, 8, (n, k), dtype=torch.int8)
+    scales = (0.001 + torch.rand(n, k // 32) * 0.02).bfloat16()
+    canonical = ops.pack(weight, scales, 0)[0]
+    try:
+        mixed = ops.pack(weight, scales, split)[0]
+    except RuntimeError as error:
+        if "ISA is unavailable" in str(error):
+            pytest.skip("SME2 unavailable")
+        raise
+    expected = ops.linear(x, mixed, n, split, 8, 2)
+    assert torch.equal(expected, ops.linear(x, canonical, n, split, 8, 2, True))
+    assert torch.equal(
+        expected,
+        native("w4a8_g32", raw=True).linear(x, canonical, n, split, 8, 2, True),
+    )
 
 
 @pytest.mark.parametrize("actual_limit", [1, 2])

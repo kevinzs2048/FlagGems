@@ -143,6 +143,77 @@ at::Tensor pack(const at::Tensor& w, const at::Tensor& scales, int64_t split) {
 struct Tile {
   int64_t row, rows, col, cols;
 };
+
+// Compact four signed INT4 nibbles from four adjacent bytes. Neon RHS uses
+// [K0,K16] nibble pairs; SME RHS uses pairs of consecutive K elements.
+uint16x4_t compact_nibbles(uint8x16_t source, bool high) {
+  auto q = vreinterpretq_u32_u8(source);
+  if (high) q = vshrq_n_u32(q, 4);
+  auto packed = vandq_u32(q, vdupq_n_u32(0x0000000f));
+  packed = vorrq_u32(packed, vandq_u32(vshrq_n_u32(q, 4), vdupq_n_u32(0x000000f0)));
+  packed = vorrq_u32(packed, vandq_u32(vshrq_n_u32(q, 8), vdupq_n_u32(0x00000f00)));
+  packed = vorrq_u32(packed, vandq_u32(vshrq_n_u32(q, 12), vdupq_n_u32(0x0000f000)));
+  return vmovn_u32(packed);
+}
+
+// Keep a single persistent Neon RHS. Reorder only the SME prefix for the
+// current linear call; its scratch is released after the synchronous Raw call.
+// No weight dequantization, second whole-model packing, or output merge.
+void reorder_sme_group(const uint8_t* rhs,
+                       uint8_t* dst,
+                       int64_t col,
+                       int64_t split,
+                       int64_t k,
+                       const Kernel& ne,
+                       const Kernel& sm) {
+  const auto blocks = k / G;
+  const auto nr = sm.nr;
+  for (size_t row = 0; row < nr; row += 8) {
+    const auto source_col = std::min<int64_t>(col + row, split - 8);
+    const auto* source = rhs + ne.rhs_offset(source_col, k, G);
+    float sums[8] = {};
+    for (int64_t block = 0; block < blocks; ++block) {
+      const auto* src = source + block * 18 * 8;
+      auto* out = dst + block * 18 * nr;
+      int32_t qsum[8] = {};
+      for (int half = 0; half < 2; ++half) {
+        uint8x16_t values[4];
+        for (int pair = 0; pair < 4; ++pair) {
+          values[pair] = vld1q_u8(src + half * 64 + pair * 16);
+          auto lo = vshrq_n_s8(vreinterpretq_s8_u8(vshlq_n_u8(values[pair], 4)), 4);
+          auto hi = vshrq_n_s8(vreinterpretq_s8_u8(values[pair]), 4);
+          auto both = vaddq_s8(lo, hi);
+          qsum[2 * pair] += vaddlv_s8(vget_low_s8(both));
+          qsum[2 * pair + 1] += vaddlv_s8(vget_high_s8(both));
+        }
+        for (int high = 0; high < 2; ++high) {
+          auto a = compact_nibbles(values[0], high), b = compact_nibbles(values[1], high);
+          auto c = compact_nibbles(values[2], high), d = compact_nibbles(values[3], high);
+          const size_t segment = high * 4 + half * 2;
+          vst1q_u16(reinterpret_cast<uint16_t*>(out + segment * nr * 2 + row * 2),
+                    vcombine_u16(vuzp1_u16(a, b), vuzp1_u16(c, d)));
+          vst1q_u16(reinterpret_cast<uint16_t*>(out + (segment + 1) * nr * 2 + row * 2),
+                    vcombine_u16(vuzp2_u16(a, b), vuzp2_u16(c, d)));
+        }
+      }
+      const auto* scales = src + 16 * 8;
+      vst1q_u8(out + 16 * nr + row * 2, vld1q_u8(scales));
+      for (int i = 0; i < 8; ++i) {
+        uint16_t bf16;
+        std::memcpy(&bf16, scales + i * 2, 2);
+        uint32_t bits = uint32_t(bf16) << 16;
+        float scale;
+        std::memcpy(&scale, &bits, 4);
+        // SME sums one complete G32 block before applying its BF16 scale.
+        // Recomputing preserves that rounding order instead of copying the
+        // Neon packer's two partial weighted sums.
+        sums[i] += qsum[i] * scale;
+      }
+    }
+    std::memcpy(dst + blocks * 18 * nr + row * 4, sums, sizeof(sums));
+    std::memcpy(dst + blocks * 18 * nr + nr * 4 + row * 4, source + blocks * 18 * 8 + 8 * 4, 8 * 4);
+  }
+}
 std::vector<Tile> tiles(int64_t m, int64_t n, Kernel u, bool sme) {
   std::vector<Tile> t;
   int64_t mt = m == 1 ? 1 : (sme ? 64 : 32), nt = sme ? 256 : 128;
@@ -163,6 +234,7 @@ struct DenseG32Plan {
   const std::vector<Tile>* sme_tiles;
   const std::vector<Tile>* neon_tiles;
   std::exception_ptr error;
+  uint8_t* shared_sme_rhs;
 };
 
 }  // namespace
@@ -180,6 +252,8 @@ extern "C" void flag_gems_arm_g32_compute(uint64_t descriptor) noexcept {
     const auto* rhs = plan.rhs;
     auto* lhs = plan.lhs;
     auto* output = plan.output;
+    const auto* sme_rhs = plan.shared_sme_rhs ? plan.shared_sme_rhs : rhs;
+    const auto* neon_rhs = plan.shared_sme_rhs ? rhs + ne.rhs_offset(split, k, G) : rhs + offset;
     std::atomic<size_t> si {0}, ni {0};
     struct alignas(128) Claim {
       std::atomic<int> active {0};
@@ -212,6 +286,11 @@ extern "C" void flag_gems_arm_g32_compute(uint64_t descriptor) noexcept {
 // Output regions are disjoint, so SME2 and Neon GEMMs can execute together.
 #pragma omp parallel num_threads(team_workers)
     {
+      if (plan.shared_sme_rhs) {
+#pragma omp for schedule(static) nowait
+        for (int64_t col = 0; col < split; col += sm.nr)
+          reorder_sme_group(rhs, plan.shared_sme_rhs + sm.rhs_offset(col, k, G), col, split, k, ne, sm);
+      }
       if (serial_neon_pack) {
         // The fork publishes the prepared LHS to every worker.
       } else {
@@ -256,7 +335,7 @@ extern "C" void flag_gems_arm_g32_compute(uint64_t descriptor) noexcept {
               k,
               G,
               lhs + (sme ? 0 : size_sm) + u.lhs_offset(tile.row, k),
-              rhs + (sme ? 0 : offset) + u.rhs_offset(tile.col, k, G),
+              (sme ? sme_rhs : neon_rhs) + u.rhs_offset(tile.col, k, G),
               output + tile.row * n + (sme ? 0 : split) + tile.col,
               n * 4,
               4,
@@ -331,7 +410,8 @@ __attribute__((noinline)) at::Tensor linear_impl(const at::Tensor& x,
                                                  int64_t split,
                                                  int64_t workers,
                                                  int64_t sme_workers,
-                                                 bool raw = false) {
+                                                 bool raw = false,
+                                                 bool shared_rhs = false) {
   TORCH_CHECK(x.device().is_cpu() && x.scalar_type() == at::kFloat && x.dim() == 2 && x.is_contiguous(),
               "Invalid contiguous input container");
   int64_t m = x.size(0), k = x.size(1);
@@ -350,18 +430,22 @@ __attribute__((noinline)) at::Tensor linear_impl(const at::Tensor& x,
 #endif
   }
   size_t offset = rhs_size(split, k, true);
-  TORCH_CHECK(rhs.device().is_cpu() && rhs.is_contiguous() && rhs.scalar_type() == at::kByte &&
-                  rhs.numel() == offset + rhs_size(n - split, k, false),
-              "Packed RHS shape mismatch");
+  TORCH_CHECK(
+      rhs.device().is_cpu() && rhs.is_contiguous() && rhs.scalar_type() == at::kByte &&
+          rhs.numel() == (shared_rhs ? rhs_size(n, k, false) : offset + rhs_size(n - split, k, false)),
+      "Packed RHS shape mismatch");
   // SME tile getters execute streaming instructions. Do not query them on
   // Neon-only hosts, even when the SME output region has zero width.
   if (split < n) flag_gems::arm::check_matrix_feature(false, m == 1);
   Kernel ne = kernel(false, m == 1), sm = split ? kernel(true, m == 1) : ne;
+  TORCH_CHECK(!shared_rhs || !split || (ne.nr == 8 && ne.kr / ne.sr == 8 && sm.kr / sm.sr == 4),
+              "Shared RHS requires the supported Neon8 and SME4-depth layouts");
   auto size_sm = split ? kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(m, k, sm.mr, sm.kr, sm.sr) : 0;
   auto size_ne =
       split < n ? kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(m, k, ne.mr, ne.kr, ne.sr) : 0;
   auto lhs = at::empty({(int64_t)(size_sm + size_ne)}, x.options().dtype(at::kByte));
   auto output = at::empty({m, n}, x.options().dtype(at::kFloat));
+  auto sme_rhs = shared_rhs && split ? at::empty({(int64_t)offset}, rhs.options()) : at::Tensor();
   auto st = tiles(m, split, sm, true), nt = tiles(m, n - split, ne, false);
   DenseG32Plan plan {x.const_data_ptr(),
                      rhs.const_data_ptr<uint8_t>(),
@@ -379,7 +463,8 @@ __attribute__((noinline)) at::Tensor linear_impl(const at::Tensor& x,
                      sm,
                      &st,
                      &nt,
-                     {}};
+                     {},
+                     sme_rhs.defined() ? sme_rhs.data_ptr<uint8_t>() : nullptr};
   if (raw)
     flag_gems::arm::invoke_dense_compute(plan, 0);
   else
@@ -392,8 +477,9 @@ at::Tensor linear(const at::Tensor& x,
                   int64_t n,
                   int64_t split,
                   int64_t workers,
-                  int64_t sme_workers) {
-  return linear_impl(x, rhs, n, split, workers, sme_workers);
+                  int64_t sme_workers,
+                  bool shared_rhs) {
+  return linear_impl(x, rhs, n, split, workers, sme_workers, false, shared_rhs);
 }
 // Decode keeps the original ATen/KleidiAI packing and matmuls. Avoid gathering
 // one repeated row and scatter_add; reduce in the original ascending-expert order.
@@ -566,8 +652,9 @@ at::Tensor linear_raw(const at::Tensor& x,
                       int64_t n,
                       int64_t split,
                       int64_t workers,
-                      int64_t sme_workers) {
-  return linear_impl(x, rhs, n, split, workers, sme_workers, true);
+                      int64_t sme_workers,
+                      bool shared_rhs) {
+  return linear_impl(x, rhs, n, split, workers, sme_workers, true, shared_rhs);
 }
 at::Tensor moe_decode_raw(const at::Tensor& x,
                           const at::Tensor& ids,
@@ -606,8 +693,10 @@ at::Tensor moe_decode_fused_raw(const at::Tensor& x,
 TORCH_LIBRARY(flag_gems_arm_g32, m) {
   m.def("set_threads(int threads) -> ()");
   m.def("pack(Tensor weight, Tensor scales, int split) -> Tensor");
-  m.def("linear(Tensor input, Tensor rhs, int n, int split, int workers, int sme_workers) -> Tensor");
-  m.def("linear.raw(Tensor input, Tensor rhs, int n, int split, int workers, int sme_workers) -> Tensor");
+  m.def(
+      "linear(Tensor input, Tensor rhs, int n, int split, int workers, int sme_workers, bool "
+      "shared_rhs=False) -> Tensor");
+  m.def("linear.raw(Tensor input, Tensor rhs, int n, int split, int workers, int sme_workers, bool shared_rhs=False) -> Tensor");
   m.def(
       "moe_decode(Tensor x, Tensor ids, Tensor gates, Tensor w1, Tensor w2, int h, int inter, int group) -> "
       "Tensor");

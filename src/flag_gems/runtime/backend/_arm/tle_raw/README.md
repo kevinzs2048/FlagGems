@@ -18,6 +18,18 @@ library and Raw helper must be rebuilt and deployed together.
 
 ## Ownership and execution
 
+G32 `linear` / `linear.raw` accept an optional final `shared_rhs=False` argument.
+The default preserves the existing prepacked mixed-RHS API. With `shared_rhs=True`,
+pass a single full-Neon tensor produced by `pack(weight, scales, 0)`, even when
+`split > 0`. Inside the synchronous compute entry, the SME prefix is reordered
+into call-local scratch and the Neon suffix is read directly from the original
+tensor. The original RHS is never modified. This avoids retaining a second full
+prefill weight for every layer. The scratch size depends on the current layer's
+SME prefix, not the total model size; activation packing still needs its existing
+per-kernel layouts. There is still temporary memory and reorder work, not a
+zero-overhead claim. Rebuild the native library before using the new argument.
+The existing six-argument API and Neon-only decode remain unchanged.
+
 `native_raw.py` and `silu_a8_raw.py` contain the compiled Triton entry kernels.
 `csrc/` contains their native arithmetic leaves and synchronous Torch host
 bindings; `lib/` is the installation destination for matched leaf DSOs.
