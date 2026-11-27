@@ -452,6 +452,55 @@ def _wide_half_gemm_config(M, N, K):
     return (128, 64, 64, 8, 2) if M <= 2048 else (128, 128, 64, 8, 2)
 
 
+@triton.jit
+def _wide_gemm_kernel(a_ptr, w_ptr, bias_ptr, c_ptr, M, N, K, stride_am, stride_wn, stride_cm,
+                      stride_bn, BIAS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                      BK: tl.constexpr, GROUP_M: tl.constexpr, EVEN_K: tl.constexpr):
+    """y = x @ W^T (+ b) for large M on wide AMD GPUs: grouped program order,
+    unmasked K loop when K % BK == 0, wrapped (in-bounds) row/column loads."""
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BM)
+    num_pid_n = tl.cdiv(N, BN)
+    group_size = GROUP_M * num_pid_n
+    first_m = (pid // group_size) * GROUP_M
+    gm = tl.minimum(num_pid_m - first_m, GROUP_M)
+    pid_m = first_m + (pid % group_size) % gm
+    pid_n = (pid % group_size) // gm
+    rm = pid_m * BM + tl.arange(0, BM)
+    rn = pid_n * BN + tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    ram = tl.max_contiguous(tl.multiple_of(rm % M, BM), BM)
+    rbn = tl.max_contiguous(tl.multiple_of(rn % N, BN), BN)
+    a_ptrs = a_ptr + ram[:, None].to(tl.int64) * stride_am + rk[None, :]
+    w_ptrs = w_ptr + rbn[None, :].to(tl.int64) * stride_wn + rk[:, None]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BK)):
+        if EVEN_K:
+            a = tl.load(a_ptrs)
+            b = tl.load(w_ptrs)
+        else:
+            km = rk < K - k * BK
+            a = tl.load(a_ptrs, mask=km[None, :], other=0.0)
+            b = tl.load(w_ptrs, mask=km[:, None], other=0.0)
+        acc = tl.dot(a, b, acc)
+        a_ptrs += BK
+        w_ptrs += BK
+    if BIAS:
+        acc += tl.load(bias_ptr + rbn * stride_bn).to(tl.float32)[None, :]
+    tl.store(c_ptr + rm[:, None].to(tl.int64) * stride_cm + rn[None, :],
+             acc.to(c_ptr.dtype.element_ty), mask=(rm[:, None] < M) & (rn[None, :] < N))
+
+
+def _wide_gemm_config(M, N, K):
+    """gfx1151 sweep at M=16384 (Qwen4 HC/indexer/router/PLE shapes): equal to
+    or faster than hipBLAS, 1.1-8.9x faster than linear_kernel."""
+    if N >= 4096 and K >= 1024:
+        return 128, 128, 64, 4, 2
+    if N <= 256:
+        return 64, 256, 64, 8, 1
+    return 64, 128, 64, 8, 1
+
+
 def _raw_linear_kernel():
     k = linear_kernel
     while not isinstance(k, triton.runtime.jit.JITFunction):
@@ -474,6 +523,16 @@ def _linear_dot(input_flat, weight, bias, M, N, K, device):
         and input_flat.dtype in (torch.float16, torch.bfloat16)
         and _wide_gpu(device)
     ):
+        if (M >= 2048 or K <= 512) and input_flat.stride(1) == 1 and stride_wk == 1:
+            bm, bn, bk, nw, ns = _wide_gemm_config(M, N, K)
+            grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn),)
+            with torch_device_fn.device(device):
+                _wide_gemm_kernel[grid](
+                    input_flat, weight, bias if bias is not None else weight, output,
+                    M, N, K, input_flat.stride(0), stride_wn, output.stride(0),
+                    _bias_stride(bias), BIAS=bias is not None, BM=bm, BN=bn, BK=bk,
+                    GROUP_M=8, EVEN_K=K % bk == 0, num_warps=nw, num_stages=ns)
+            return output
         bm, bn, bk, nw, ns = _wide_half_gemm_config(M, N, K)
         with torch_device_fn.device(device):
             _raw_linear_kernel()[(triton.cdiv(M, bm), triton.cdiv(N, bn))](

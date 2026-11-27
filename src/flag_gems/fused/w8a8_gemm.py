@@ -144,6 +144,12 @@ def _pick_gemv(M, N, K, device):
 
 
 def _pick_gemm(M, N, K, device):
+    if M >= 2048 and _arch(device).startswith("gfx11"):
+        # gfx1151 sweep at M=16384 (Qwen4 dense W8A8 shapes): 1.13-1.33x over
+        # 128x256x64/8 warps, ~35 TOPS on the 2048-4096-wide shapes.
+        if K <= 512:
+            return dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=128, GROUP_M=1, num_warps=4)
+        return dict(BLOCK_M=64, BLOCK_N=128, BLOCK_K=128, GROUP_M=8, num_warps=4)
     if M >= 512:
         cfg = dict(BLOCK_M=128, BLOCK_N=256, BLOCK_K=64, GROUP_M=8, num_warps=8)
     elif M >= 128:
