@@ -295,6 +295,19 @@ def test_arm_g32_linear_and_raw(native, raw, rows, n, split, monkeypatch):
     torch.testing.assert_close(out, expected, rtol=2e-4, atol=2e-5)
     assert torch.equal(out, native("w4a8_g32", raw=True).linear(*args))
 
+    if split == 0:
+        original_threads = torch.get_num_threads()
+        try:
+            for count in (1, 2):
+                torch.set_num_threads(count)
+                auto_args = [*args[:4], 0, args[5]]
+                assert torch.equal(out, ops.linear(*auto_args))
+                assert torch.equal(
+                    out, native("w4a8_g32", raw=True).linear(*auto_args)
+                )
+        finally:
+            torch.set_num_threads(original_threads)
+
     if split:
         canonical = ops.pack(w, scale, 0)[0]
         before = canonical.clone()

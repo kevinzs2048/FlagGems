@@ -19,6 +19,11 @@ library and Raw helper must be rebuilt and deployed together.
 ## Ownership and execution
 
 G32 `linear` / `linear.raw` accept an optional final `shared_rhs=False` argument.
+The `workers` argument also accepts zero: the operator reads the current Torch
+thread count at execution time. This supports phase-aware compiled callers
+without capturing a prefill thread count or tracing `torch.get_num_threads()`.
+Positive worker counts retain their existing behavior. This requires rebuilding
+the matching native leaf library.
 The default preserves the existing prepacked mixed-RHS API. With `shared_rhs=True`,
 pass a single full-Neon tensor produced by `pack(weight, scales, 0)`, even when
 `split > 0`. Inside the synchronous compute entry, the SME prefix is reordered

@@ -415,6 +415,9 @@ __attribute__((noinline)) at::Tensor linear_impl(const at::Tensor& x,
   TORCH_CHECK(x.device().is_cpu() && x.scalar_type() == at::kFloat && x.dim() == 2 && x.is_contiguous(),
               "Invalid contiguous input container");
   int64_t m = x.size(0), k = x.size(1);
+  // Resolve the caller's current phase policy at execution time. A zero
+  // sentinel keeps torch.get_num_threads out of Dynamo's tensor graph.
+  if (workers == 0) workers = at::get_num_threads();
   TORCH_CHECK(m > 0 && k > 0 && k % G == 0 && n > 0 && split >= 0 && split <= n && split % 64 == 0 &&
                   workers > 0 && workers <= 64,
               "Invalid linear configuration");
