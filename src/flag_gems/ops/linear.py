@@ -486,7 +486,7 @@ def _wide_gemm_kernel(a_ptr, w_ptr, bias_ptr, c_ptr, M, N, K, stride_am, stride_
         a_ptrs += BK
         w_ptrs += BK
     if BIAS:
-        acc += tl.load(bias_ptr + rbn * stride_bn).to(tl.float32)[None, :]
+        acc += tl.load(bias_ptr + rn * stride_bn, mask=rn < N, other=0.0).to(tl.float32)[None, :]
     tl.store(c_ptr + rm[:, None].to(tl.int64) * stride_cm + rn[None, :],
              acc.to(c_ptr.dtype.element_ty), mask=(rm[:, None] < M) & (rn[None, :] < N))
 
