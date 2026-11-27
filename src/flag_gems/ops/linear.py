@@ -144,12 +144,18 @@ def linear_gemv_kernel(
     stride_pn,
     stride_pk,
     K_CHUNK,
+    bias_ptr,
+    stride_bn,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
+    DIRECT: tl.constexpr,
+    BIAS: tl.constexpr,
 ):
     """partial[m, sk, n] = sum over this split's k range of x[m, k] * W[n, k]; the
-    caller sets BLOCK_SIZE_M == M, so the work is exactly M*N*K multiply-adds."""
+    caller sets BLOCK_SIZE_M == M, so the work is exactly M*N*K multiply-adds.
+    DIRECT (a single split): partial_ptr is the output; the bias add and the cast
+    happen here, so no reduce launch is needed."""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
 
@@ -175,11 +181,20 @@ def linear_gemv_kernel(
                 other=0.0,
             )
             acc += tl.sum(w.to(tl.float32) * x.to(tl.float32)[None, :], axis=1)
-        tl.store(
-            partial_ptr + m * stride_pm + pid_k * stride_pk + offs_n * stride_pn,
-            acc,
-            mask=mask_n,
-        )
+        if DIRECT:
+            if BIAS:
+                acc += tl.load(bias_ptr + offs_n * stride_bn, mask=mask_n, other=0.0)
+            tl.store(
+                partial_ptr + m * stride_pm + offs_n * stride_pn,
+                acc.to(partial_ptr.dtype.element_ty),
+                mask=mask_n,
+            )
+        else:
+            tl.store(
+                partial_ptr + m * stride_pm + pid_k * stride_pk + offs_n * stride_pn,
+                acc,
+                mask=mask_n,
+            )
 
 
 @triton.jit
@@ -299,6 +314,15 @@ def _half_gemv_config(N, K, device=None):
     """bf16/fp16 small-M GEMV tiles (GPU-time sweep on gfx1150, M=1):
     router 256x2048 11.7 -> 5.4 us, shared gate 1x2048 20 -> 2.7 us,
     lm_head 248320x2048 12.41 -> 12.16 ms vs the BLOCK_M-padded dot path."""
+    if device is not None and _wide_gpu(device) and K > 2048:
+        # gfx1151, Qwen4 hyper-connection down projections (HIP-graph GPU time,
+        # M=1): 272x8192 41.2 -> 23.9 us (186 GB/s), 256x8192 41.9 -> 22.7 us.
+        # The generic rule left 34 one-warp programs for 272 rows.
+        return 8, 2048, 1, 8
+    if device is not None and _wide_gpu(device) and K <= 512:
+        # Short rows (Qwen4 hyper-connection up projection 8192x256):
+        # 54.7 -> 22.8 us (184 GB/s); one-row programs starve on 512-byte rows.
+        return 16, triton.next_power_of_2(K), 1, 4
     if device is not None and _wide_gpu(device) and K <= 2048:
         # gfx1151 sweep (runs/m5_sweep.py bf16, HIP-graph GPU time): whole-row
         # K tiles, 8 warps.  lm_head 248320x2048 5478 -> 4340 us (234 GB/s),
@@ -326,12 +350,42 @@ def _linear_gemv(input_flat, weight, bias, M, K, N, cfg=None):
     split_k = max(1, min(max_split, triton.cdiv(K, block_k)))
     k_chunk = triton.cdiv(K, split_k)
 
+    output = torch.empty((M, N), device=input_flat.device, dtype=input_flat.dtype)
+    grid_partial = (triton.cdiv(N, block_n), split_k)
+    bias_arg = bias if bias is not None else weight
+    if split_k == 1:
+        # One split: store the output directly (saves the reduce launch,
+        # ~2 us each; Qwen4 decode runs ~250 of these GEMVs per token).
+        with torch_device_fn.device(input_flat.device):
+            linear_gemv_kernel[grid_partial](
+                input_flat,
+                weight,
+                output,
+                N,
+                K,
+                input_flat.stride(0),
+                input_flat.stride(1),
+                weight.stride(0),
+                weight.stride(1),
+                output.stride(0),
+                output.stride(1),
+                0,
+                k_chunk,
+                bias_arg,
+                _bias_stride(bias),
+                BLOCK_SIZE_M=M,
+                BLOCK_SIZE_N=block_n,
+                BLOCK_SIZE_K=block_k,
+                DIRECT=True,
+                BIAS=bias is not None,
+                num_warps=num_warps,
+                num_stages=_GEMV_NUM_STAGES,
+            )
+        return output
+
     partial = torch.empty(
         (M, split_k, N), device=input_flat.device, dtype=torch.float32
     )
-    output = torch.empty((M, N), device=input_flat.device, dtype=input_flat.dtype)
-
-    grid_partial = (triton.cdiv(N, block_n), split_k)
     grid_reduce = (triton.cdiv(N, block_n),)
 
     with torch_device_fn.device(input_flat.device):
@@ -350,9 +404,13 @@ def _linear_gemv(input_flat, weight, bias, M, K, N, cfg=None):
             partial.stride(2),
             partial.stride(1),
             k_chunk,
+            bias_arg,
+            0,
             BLOCK_SIZE_M=M,
             BLOCK_SIZE_N=block_n,
             BLOCK_SIZE_K=block_k,
+            DIRECT=False,
+            BIAS=False,
             num_warps=num_warps,
             num_stages=_GEMV_NUM_STAGES,
         )
@@ -375,6 +433,32 @@ def _linear_gemv(input_flat, weight, bias, M, K, N, cfg=None):
     return output
 
 
+def _wide_half_gemm_config(M, N, K):
+    """gfx1151 bf16/fp16 tiles for M >= 128 (raw-kernel sweep, GPU time, Qwen4
+    shapes). The libtuner list is NVIDIA's (3-6 stages; 64 KB LDS here) and its
+    picks were 1.1-2.8x off these, e.g. M=1024: hyper-connection down 272x8192
+    295 -> 181 us, up 8192x256 395 -> 288 us, indexer 640x2048 199 -> 115 us,
+    router 256x2048 101 -> 59 us, PLE kv 10240x2048 2476 -> 1783 us."""
+    if K <= 512:  # short reduction: output-write bound
+        if M <= 512:
+            return 128, 32, 64, 4, 2
+        return (64, 128, 64, 8, 2) if M <= 2048 else (128, 128, 32, 8, 1)
+    if N <= 512 and K >= 4096:  # few output columns, long K
+        if M <= 512:
+            return 64, 32, 64, 4, 2
+        return (128, 32, 64, 4, 2) if M <= 2048 else (128, 128, 64, 8, 2)
+    if M <= 512:
+        return 64, 32, 64, 4, 2
+    return (128, 64, 64, 8, 2) if M <= 2048 else (128, 128, 64, 8, 2)
+
+
+def _raw_linear_kernel():
+    k = linear_kernel
+    while not isinstance(k, triton.runtime.jit.JITFunction):
+        k = k.fn
+    return k
+
+
 def _linear_dot(input_flat, weight, bias, M, N, K, device):
     if input_flat.dtype == torch.float32 and _may_transpose(weight, M):
         weight = _transpose_weight(weight)
@@ -384,6 +468,37 @@ def _linear_dot(input_flat, weight, bias, M, N, K, device):
         stride_wk, stride_wn = weight.stride(1), weight.stride(0)
 
     output = torch.empty((M, N), device=device, dtype=input_flat.dtype)
+
+    if (
+        M >= 128
+        and input_flat.dtype in (torch.float16, torch.bfloat16)
+        and _wide_gpu(device)
+    ):
+        bm, bn, bk, nw, ns = _wide_half_gemm_config(M, N, K)
+        with torch_device_fn.device(device):
+            _raw_linear_kernel()[(triton.cdiv(M, bm), triton.cdiv(N, bn))](
+                input_flat,
+                weight,
+                bias if bias is not None else weight,
+                output,
+                M,
+                N,
+                K,
+                input_flat.stride(0),
+                input_flat.stride(1),
+                stride_wn,
+                stride_wk,
+                output.stride(0),
+                output.stride(1),
+                _bias_stride(bias),
+                BIAS=bias is not None,
+                BLOCK_SIZE_M=bm,
+                BLOCK_SIZE_N=bn,
+                BLOCK_SIZE_K=bk,
+                num_warps=nw,
+                num_stages=ns,
+            )
+        return output
 
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_SIZE_M"]),
