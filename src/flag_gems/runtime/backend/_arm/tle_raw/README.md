@@ -43,6 +43,14 @@ explicit reference/comparison route. They are not a second default backend.
 A Raw call still needs its compiled native leaves; moving their sources here
 does not remove compilation or the optional KAI dependency.
 
+The optional G32 bundle also exports FP32 `router_gemv_ordered` and
+`router_gemv_ordered.raw`. Both take a contiguous CPU input of shape
+`[1, K]` and a contiguous CPU weight of shape `[experts, K]`. The output
+has shape `[1, experts]`. Each thread handles independent experts and
+accumulates the products of each expert row in ascending K order with
+contraction disabled. This execution order targets the tested CIX P1
+PyTorch router. Other BLAS implementations may use another reduction order.
+
 ## Build
 
 ### BF16 residual LayerNorm and exact GELU

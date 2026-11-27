@@ -50,6 +50,10 @@ def _silu_pack(gate_up, mr):
     )
 
 
+def _router_gemv_ordered(x, weight):
+    return x.new_empty((1, weight.shape[0]))
+
+
 def _moe(input, routing, w1, w2, h, *args):
     return input.new_empty((input.shape[0], h), dtype=torch.float32)
 
@@ -69,6 +73,7 @@ def register_arm_fake_kernels():
             "linear": _linear,
         },
         "flag_gems_arm_g32": {
+            "router_gemv_ordered": _router_gemv_ordered,
             "linear": _linear,
             "moe_decode": _moe_decode,
             "moe_prefill": _moe_selected,

@@ -690,6 +690,19 @@ def test_arm_moe_prefill_preselected(native, raw, rows, experts, top, dtype):
                 assert fake_output.shape == x.shape and fake_output.dtype == dtype
 
 
+def test_arm_router_gemv_ordered(native, raw):
+    generator = torch.Generator().manual_seed(2716)
+    x = torch.randn(1, 37, generator=generator)
+    w = torch.randn(11, 37, generator=generator)
+    expected = torch.zeros(1, 11)
+    for k in range(x.shape[1]):
+        expected += x[:, k] * w[:, k]
+    for path in (native("w4a8_g32"), native("w4a8_g32", raw=True)):
+        assert torch.equal(path.router_gemv_ordered(x, w), expected)
+        with pytest.raises(RuntimeError, match="contiguous CPU FP32"):
+            path.router_gemv_ordered(x, w.t())
+
+
 def test_arm_raw_errors_do_not_poison_entry(native, raw):
     ops = native("w8a8", raw=True)
     with pytest.raises(RuntimeError, match="Expected contiguous FP32"):

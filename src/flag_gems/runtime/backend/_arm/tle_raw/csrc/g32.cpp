@@ -659,6 +659,31 @@ at::Tensor linear_raw(const at::Tensor& x,
                       bool shared_rhs) {
   return linear_impl(x, rhs, n, split, workers, sme_workers, true, shared_rhs);
 }
+// Keep the K reduction in source order, and distribute independent expert rows.
+at::Tensor router_gemv_ordered(const at::Tensor& x, const at::Tensor& weight) {
+  TORCH_CHECK(x.device().is_cpu() && weight.device().is_cpu() &&
+              x.scalar_type() == at::kFloat && weight.scalar_type() == at::kFloat &&
+              x.is_contiguous() && weight.is_contiguous() &&
+              x.dim() == 2 && x.size(0) == 1 && weight.dim() == 2 &&
+              x.size(1) == weight.size(1) && weight.size(0) > 0 && x.size(1) > 0,
+              "Expected contiguous CPU FP32 input [1,K] and weight [experts,K]");
+  const auto experts = weight.size(0);
+  const auto width = weight.size(1);
+  auto result = at::empty({1, experts}, x.options());
+  const float* input = x.const_data_ptr<float>();
+  const float* weights = weight.const_data_ptr<float>();
+  float* scores = result.mutable_data_ptr<float>();
+  const auto threads = std::min<int64_t>(at::get_num_threads(), experts);
+#pragma omp parallel for schedule(static) num_threads(threads)
+  for (int64_t expert = 0; expert < experts; ++expert) {
+    const float* row = weights + expert * width;
+    float sum = 0.0f;
+    for (int64_t k = 0; k < width; ++k) sum += input[k] * row[k];
+    scores[expert] = sum;
+  }
+  return result;
+}
+
 at::Tensor moe_decode_raw(const at::Tensor& x,
                           const at::Tensor& ids,
                           const at::Tensor& gates,
@@ -694,6 +719,8 @@ at::Tensor moe_decode_fused_raw(const at::Tensor& x,
 
 }  // namespace
 TORCH_LIBRARY(flag_gems_arm_g32, m) {
+  m.def("router_gemv_ordered(Tensor x, Tensor weight) -> Tensor");
+  m.def("router_gemv_ordered.raw(Tensor x, Tensor weight) -> Tensor");
   m.def("set_threads(int threads) -> ()");
   m.def("pack(Tensor weight, Tensor scales, int split) -> Tensor");
   m.def(
@@ -726,6 +753,10 @@ TORCH_LIBRARY_IMPL(flag_gems_arm_g32, CatchAll, m) {
   });
 }
 TORCH_LIBRARY_IMPL(flag_gems_arm_g32, CPU, m) {
+  m.impl("router_gemv_ordered", router_gemv_ordered);
+  m.impl("router_gemv_ordered.raw", [](const at::Tensor& x, const at::Tensor& weight) {
+    return flag_gems::arm::invoke_raw([&] { return router_gemv_ordered(x, weight); });
+  });
   m.impl("pack", pack);
   m.impl("linear", linear);
   m.impl("linear.raw", linear_raw);
