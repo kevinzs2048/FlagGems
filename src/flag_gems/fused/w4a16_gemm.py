@@ -29,6 +29,7 @@ CDNA).  Small-N shapes split K across programs; partials are reduced in fp32.
 
 import functools
 import logging
+import os
 
 import torch
 import triton
@@ -367,6 +368,22 @@ def _pick_config(M, N, K, group, device):
         return dict(BLOCK_M=16, BLOCK_N=32, BLOCK_K=block_k, SPLIT_K=1, GROUP_M=1,
                     num_warps=2, num_stages=1)
     if M >= 512 and _wide_gpu(device):
+        # Large-M refinements (Qwen4 W4A16 g128 dense shapes, paired sweep vs
+        # the M=1024 table below, all bit-identical): 128x256x32 for big N/K
+        # from 4096 rows (8K: 16-21 -> 21-22 TF), 64-row tiles for K<=512
+        # (from ~1K rows, -11..-25%) and for N<=1024 (only >= 8192 rows; worse
+        # at 3-4K). g32 (Qwen3.6) is 2% slower at 8K with these -> g128 only.
+        # FLAGGEMS_W4A16_WIDE_LARGE_M=0 restores the M=1024 table.
+        if group >= 128 and os.environ.get("FLAGGEMS_W4A16_WIDE_LARGE_M", "1") == "1":
+            if K <= 512 and M >= 768 and N >= 128 and K % 32 == 0:
+                return dict(BLOCK_M=64, BLOCK_N=128, BLOCK_K=32, SPLIT_K=1, GROUP_M=8,
+                            num_warps=4, num_stages=1, FAST_DEQ=True)
+            if M >= 4096 and N >= 2048 and K >= 2048 and K % 32 == 0:
+                return dict(BLOCK_M=128, BLOCK_N=256, BLOCK_K=32, SPLIT_K=1, GROUP_M=8,
+                            num_warps=8, num_stages=1, FAST_DEQ=True)
+            if M >= 8192 and N <= 1024 and N >= 64 and K % 64 == 0:
+                return dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=64, SPLIT_K=1, GROUP_M=8,
+                            num_warps=4, num_stages=1, FAST_DEQ=False)
         # gfx1151 sweep (runs/m5_gemm_sweep.py, M=1024): 8-warp 256-row tiles.
         #   8192x2048 17.9 -> 22.3 TF, 2048x4096 14.3 -> 21.1 TF,
         #   512x2048 12.3 -> 18.3 TF (128x64x64).
