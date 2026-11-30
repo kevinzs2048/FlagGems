@@ -384,6 +384,18 @@ def _pick_config(M, N, K, group, device):
             if M >= 8192 and N <= 1024 and N >= 64 and K % 64 == 0:
                 return dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=64, SPLIT_K=1, GROUP_M=8,
                             num_warps=4, num_stages=1, FAST_DEQ=False)
+        # g32 shared-expert shapes (Qwen4 test checkpoint, paired sweep, both
+        # bit-identical to the table below): K<=512 -> 64x64x64/4w (-20% at
+        # 1K, -15% at 8K); N<=1024 only from ~6K rows (-17% at 8K, no gain
+        # at 1K). The big g32 shapes keep the table (Qwen3.6 lost 2% with the
+        # g128 tiles above).
+        if group < 128 and os.environ.get("FLAGGEMS_W4A16_WIDE_LARGE_M", "1") == "1":
+            if K <= 512 and M >= 768 and K % 64 == 0:
+                return dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=64, SPLIT_K=1, GROUP_M=8,
+                            num_warps=4, num_stages=1, FAST_DEQ=True)
+            if N <= 1024 and M >= 6144 and K % 64 == 0:
+                return dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=64, SPLIT_K=1, GROUP_M=8,
+                            num_warps=4, num_stages=1, FAST_DEQ=False)
         # gfx1151 sweep (runs/m5_gemm_sweep.py, M=1024): 8-warp 256-row tiles.
         #   8192x2048 17.9 -> 22.3 TF, 2048x4096 14.3 -> 21.1 TF,
         #   512x2048 12.3 -> 18.3 TF (128x64x64).
