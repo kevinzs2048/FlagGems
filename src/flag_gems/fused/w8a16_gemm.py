@@ -13,6 +13,7 @@ Dequantisation multiplies in fp32 and rounds once to the activation dtype
 """
 
 import logging
+import os
 
 import torch
 import triton
@@ -103,9 +104,21 @@ def _w8a16_gemm_kernel(
 
 
 def _pick_gemv_config(N, K, group):
-    block_k = 256 if K % 256 == 0 else (128 if K % 128 == 0 else 64)
-    block_n = 8 if N >= 4096 else 4
-    return dict(BLOCK_N=block_n, BLOCK_K=block_k, num_warps=4, num_stages=1)
+    # One row per program, the whole row (up to 4096) in one K step: on gfx1151
+    # (CUDA-graph replay, rotating weights) 12288x2048 / 9216x2048 / 2048x4096
+    # run at 199-204 GB/s (94-96% of measured peak) vs 63-127 GB/s with
+    # 4-8 rows x 256. Many 1-warp programs keep enough loads in flight; tiny
+    # N (e.g. 64) needs 4 warps to have any parallelism at all.
+    # FLAGGEMS_W8A16_GEMV_LEGACY=1: the first table (A/B reference)
+    if os.environ.get("FLAGGEMS_W8A16_GEMV_LEGACY") == "1":
+        return dict(BLOCK_N=8 if N >= 4096 else 4,
+                    BLOCK_K=256 if K % 256 == 0 else (128 if K % 128 == 0 else 64),
+                    num_warps=4, num_stages=1)
+    block_k = 4096
+    while block_k > 16 and K % block_k:
+        block_k //= 2
+    return dict(BLOCK_N=1, BLOCK_K=block_k, num_warps=1 if N >= 1024 else 4,
+                num_stages=1)
 
 
 def _pick_gemm_config(M, N, K, group):
