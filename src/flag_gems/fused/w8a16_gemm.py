@@ -56,6 +56,46 @@ def _w8a16_gemv_kernel(
 
 
 @triton.jit
+def _w8a16_gemv_mrows_kernel(
+    x_ptr, w_ptr, s_ptr, y_ptr, b_ptr,
+    M, N, K,
+    stride_xm, stride_wn, stride_sn, stride_ym,
+    GROUP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """2 <= M <= BLOCK_M (small decode batches): each weight row is read once
+    and applied to all M activation rows (no tl.dot: M < 16)."""
+    pid = tl.program_id(0)
+    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    offs_m = tl.arange(0, BLOCK_M)
+    mask_m = offs_m < M
+    offs_k = tl.arange(0, BLOCK_K)
+    w_rows = w_ptr + offs_n.to(tl.int64)[:, None] * stride_wn
+    s_rows = s_ptr + offs_n.to(tl.int64)[:, None] * stride_sn
+    x_rows = x_ptr + offs_m.to(tl.int64)[:, None] * stride_xm
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs_k
+        x = tl.load(x_rows + k[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        w = tl.load(w_rows + k[None, :], mask=mask_n[:, None], other=0).to(tl.float32)
+        if GROUP >= BLOCK_K:
+            s = tl.load(s_rows + k0 // GROUP, mask=mask_n[:, None], other=0.0).to(tl.float32)
+        else:
+            s = tl.load(s_rows + (k // GROUP)[None, :], mask=mask_n[:, None],
+                        other=0.0).to(tl.float32)
+        ws = w * s  # [BN, BK]
+        acc += tl.sum(x[:, None, :] * ws[None, :, :], axis=2)
+    if HAS_BIAS:
+        acc += tl.load(b_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+    tl.store(y_ptr + offs_m.to(tl.int64)[:, None] * stride_ym + offs_n[None, :],
+             acc.to(y_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit
 def _w8a16_gemm_kernel(
     x_ptr, w_ptr, s_ptr, y_ptr, b_ptr,
     M, N, K,
@@ -121,6 +161,32 @@ def _pick_gemv_config(N, K, group):
                 num_stages=1)
 
 
+def _pow2_div(K, cap):
+    b = cap
+    while b > 16 and K % b:
+        b //= 2
+    return b
+
+
+def _pick_mrows_config(M, N, K, group):
+    # gfx1151 CUDA-graph sweep (GDN/QSA shapes, rotating weights) vs the
+    # 16-row tl.dot path (42-57 GB/s): M<=4 -> 4 rows x whole-row K (<=2048),
+    # 140-194 GB/s; M<=8 -> 4 rows x 512 (K<=2048) or 2 rows x 2048 (K>2048);
+    # tiny N -> 1 row. Per decode step 25.8 -> 7.3/7.9/9.3 ms at M=2/4/8.
+    bm = triton.next_power_of_2(M)
+    if N < 128:
+        return dict(BLOCK_M=bm, BLOCK_N=1, BLOCK_K=_pow2_div(K, 2048),
+                    num_warps=4, num_stages=1)
+    if bm <= 4:
+        return dict(BLOCK_M=bm, BLOCK_N=4, BLOCK_K=_pow2_div(K, 2048),
+                    num_warps=2 if K <= 2048 else 4, num_stages=1)
+    if K <= 2048:
+        return dict(BLOCK_M=bm, BLOCK_N=4, BLOCK_K=_pow2_div(K, 512),
+                    num_warps=1, num_stages=1)
+    return dict(BLOCK_M=bm, BLOCK_N=2, BLOCK_K=_pow2_div(K, 2048),
+                num_warps=4, num_stages=1)
+
+
 def _pick_gemm_config(M, N, K, group):
     block_k = 64 if K % 64 == 0 else 32
     if M <= 32:
@@ -138,6 +204,9 @@ def _pick_gemm_config(M, N, K, group):
     # -10..-19% at 1K, -6..-9% at 8K (64-row N: -27..-57%).
     return dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=64 if K % 64 == 0 else 32, GROUP_M=8,
                 num_warps=4, num_stages=2)
+
+
+MROWS_MAX = 8
 
 
 def w8a16_gemm(x, w, w_s, group_size, bias=None, config=None):
@@ -160,6 +229,16 @@ def w8a16_gemm(x, w, w_s, group_size, bias=None, config=None):
             grid = (triton.cdiv(N, cfg["BLOCK_N"]),)
             _w8a16_gemv_kernel[grid](
                 x, w, w_s, y, b, N, K, w.stride(0), w_s.stride(0),
+                GROUP=group_size, HAS_BIAS=has_bias,
+                num_warps=nw, num_stages=ns, **cfg)
+        elif M <= MROWS_MAX and os.environ.get("FLAGGEMS_W8A16_MROWS", "1") == "1":
+            cfg = dict(config) if config else _pick_mrows_config(M, N, K, group_size)
+            assert K % cfg["BLOCK_K"] == 0 and cfg["BLOCK_M"] >= M, (K, M, cfg)
+            nw, ns = cfg.pop("num_warps"), cfg.pop("num_stages")
+            grid = (triton.cdiv(N, cfg["BLOCK_N"]),)
+            _w8a16_gemv_mrows_kernel[grid](
+                x, w, w_s, y, b, M, N, K,
+                x.stride(0), w.stride(0), w_s.stride(0), y.stride(0),
                 GROUP=group_size, HAS_BIAS=has_bias,
                 num_warps=nw, num_stages=ns, **cfg)
         else:
