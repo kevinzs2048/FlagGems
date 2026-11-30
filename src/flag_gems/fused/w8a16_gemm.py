@@ -129,8 +129,15 @@ def _pick_gemm_config(M, N, K, group):
     if M <= 256:
         return dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=block_k, GROUP_M=8,
                     num_warps=4, num_stages=1)
-    return dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=block_k, GROUP_M=8,
-                num_warps=8, num_stages=1)
+    if os.environ.get("FLAGGEMS_W8A16_GEMM_LEGACY") == "1":  # first table (A/B)
+        return dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=block_k, GROUP_M=8,
+                    num_warps=8, num_stages=1)
+    # gfx1151 paired sweep (Qwen4 GDN/QSA shapes 12288x2048, 9216x2048,
+    # 2048x4096, 64x2048 at M=1000/8000): 64x64x64 / 4 warps / 2 stages is
+    # within a few % of the best per shape everywhere; vs 128x128x64/8w:
+    # -10..-19% at 1K, -6..-9% at 8K (64-row N: -27..-57%).
+    return dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=64 if K % 64 == 0 else 32, GROUP_M=8,
+                num_warps=4, num_stages=2)
 
 
 def w8a16_gemm(x, w, w_s, group_size, bias=None, config=None):
