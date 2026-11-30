@@ -26,6 +26,7 @@ i.e. the compressed-tensors int32 ``[E, N, K // 8]`` words viewed as bytes),
 """
 
 import logging
+import os
 
 import torch
 import triton
@@ -33,6 +34,7 @@ import triton.language as tl
 
 from flag_gems.fused.w4a16_gemm import (
     _dequant_tile,
+    _wide_gpu,
     _dot_words,
     _load_tile_scales,
     _x8_columns,
@@ -116,13 +118,26 @@ def _pow2_divisor(n, cap):
     return b
 
 
-def _pick(N, K):
+def _pick(N, K, group=None, device=None):
     """gfx1150 sweep (GPU time, M=1, top-8): long rows -> 8 rows x whole K,
     1 warp (w13 2048: 64 GB/s); short rows (K<=512) -> 64 rows x 32 words,
-    2 warps (w2 512: 46 -> 69 GB/s)."""
+    2 warps (w2 512: 46 -> 69 GB/s).
+
+    gfx1151 (CUDA-graph replay, 1 token x top-8, rotating expert sets, paired
+    vs the table above; Qwen4 E=256 2048/512): short rows -> 32 rows x 32
+    words, 1 warp (-11% g32, -11% g128); long rows with g32 scales -> 4 warps
+    (-9%; g128 keeps 1 warp, already ~198 GB/s).
+    FLAGGEMS_MOE_W4_GEMV_LEGACY=1 keeps the gfx1150 table (A/B reference).
+    """
     KW = K // 8
+    wide = (device is not None and _wide_gpu(device)
+            and os.environ.get("FLAGGEMS_MOE_W4_GEMV_LEGACY") != "1")
     if KW <= 64:
+        if wide:
+            return 32, _pow2_divisor(KW, 32), 1
         return 64, _pow2_divisor(KW, 32), 2
+    if wide and group is not None and group <= 32:
+        return 8, _pow2_divisor(KW, 256), 4
     return 8, _pow2_divisor(KW, 256), 1
 
 
@@ -142,7 +157,7 @@ def invoke_fused_moe_wna16_gemv(
     b32 = B.view(torch.int32) if B.dtype == torch.uint8 else B
     em = min(sorted_token_ids.numel(), num_valid * block_size_m)
     n_blocks = triton.cdiv(em, block_size_m)
-    block_n, block_kw, warps = _pick(N, K)
+    block_n, block_kw, warps = _pick(N, K, group_size, A.device)
     c2 = C.view(-1, N)
     grid = (n_blocks, triton.cdiv(N, block_n))
     with torch.cuda.device(A.device):
