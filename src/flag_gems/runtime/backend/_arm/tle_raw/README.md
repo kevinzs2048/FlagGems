@@ -400,3 +400,28 @@ Measure the native and selected Triton/Raw paths with matching inputs, shapes,
 packing and thread counts on each target. Operator tests do not establish
 whole-model speed or CIX P1 acceptance; keep benchmark evidence outside this
 library's source tree.
+
+## MiniCPM5-15B single-token layer
+
+M5 Pro and CIX P1 build the same `csrc/minicpm5_layer.cpp` and call the
+same `minicpm5_layer.layer_decode_ops()` interface. The three Torch operators
+are `pre`, `post` and `final_norm`. The macOS build uses the G32 runtime's
+packed expert operator. Linux binds the three cached Triton expert entries.
+Both use the shared Arm NEON normalization, projections and output merging.
+
+The `flag_gems_minicpm5_layer` CMake target links to the repository's G32
+target when `FLAGGEMS_BUILD_ARM_KAI=ON`. To build just the layer for an
+existing RC3 developer runtime, set `G32_LIBRARY` to its absolute G32
+library path and `Torch_DIR` to its matching Torch CMake directory. From
+the FlagGems checkout run:
+
+```sh
+cmake -S src/flag_gems/runtime/backend/_arm/tle_raw/csrc -B build-arm-layer \
+  -DCMAKE_BUILD_TYPE=Release -DTorch_DIR="$Torch_DIR" \
+  -DFLAGGEMS_ARM_G32_LIBRARY="$G32_LIBRARY"
+cmake --build build-arm-layer --target flag_gems_minicpm5_layer
+cmake --install build-arm-layer --component minicpm5_layer --prefix "$PWD/src"
+```
+
+The install places the host library alongside the Python package. Use a
+release staging site-packages directory as the prefix when packaging it.

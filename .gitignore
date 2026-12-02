@@ -47,3 +47,6 @@ docs/benchmark/
 # Packaging build outputs (packaging/{debian,rpm} helpers)
 debian-packages/
 rpm-packages/
+
+# Locally installed MiniCPM5 Arm fusion library
+/src/flag_gems/runtime/backend/_arm/tle_raw/lib/libflag_gems_minicpm5_layer.dylib

@@ -1,5 +1,6 @@
 """Bind cached Triton CPU entries once before the single-sequence graph executes."""
 import ctypes
+import sys
 from functools import lru_cache
 from pathlib import Path
 
@@ -7,7 +8,13 @@ import torch
 
 @lru_cache(maxsize=1)
 def layer_decode_ops():
-    native_path = Path(__file__).resolve().parent / "lib" / "libflag_gems_minicpm5_layer.so"
+    directory = Path(__file__).resolve().parent / "lib"
+    if sys.platform == "darwin":
+        torch.ops.load_library(str(directory / "libflag_gems_minicpm5_layer.dylib"))
+        return torch.ops.flag_gems_arm_minicpm5, ()
+    if sys.platform != "linux":
+        raise RuntimeError("MiniCPM5 Arm layer kernels require Darwin or Linux")
+    native_path = directory / "libflag_gems_minicpm5_layer.so"
     torch.ops.load_library(str(native_path))
     from ..quantized_linear.routed_w4a8_g32_kai import _p1_abi, _shared_input, _expert, _reduce
     _, kr, sr, common, down = _p1_abi()

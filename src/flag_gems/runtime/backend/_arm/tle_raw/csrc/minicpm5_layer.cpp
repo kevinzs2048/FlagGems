@@ -17,6 +17,14 @@ static Tensor proj(const Tensor& x,const Tensor& w,int64_t n,int64_t threads){
     static auto op=c10::Dispatcher::singleton().findSchemaOrThrow("flag_gems_arm_g32::linear","raw");
     return callop(op,{x,w,n,int64_t(0),threads,int64_t(-1),false});
 }
+#if defined(__APPLE__)
+// M5 uses the packed expert operator supplied by its G32 runtime.
+static Tensor routed(const Tensor& x, const Tensor& ids, const Tensor& gates,
+                     const Tensor& w1, const Tensor& w2) {
+    static auto op = c10::Dispatcher::singleton().findSchemaOrThrow("flag_gems_arm_g32::moe_decode", "raw");
+    return callop(op, {x, ids, gates, w1, w2, int64_t(2048), int64_t(512), int64_t(32)});
+}
+#else
 #include <ATen/Parallel.h>
 // Host scheduling for the three cached Triton CPU entries.
 using Grid = uint32_t;
@@ -34,7 +42,7 @@ extern "C" void flag_gems_bind_minicpm5_layer_entries(void *pack,void *expert,vo
     common_bytes=common;
     down_bytes=down;
 }
-static Tensor cached_tle_routed(const Tensor& x,const Tensor& ids,const Tensor& gates,const Tensor& w1,const Tensor& w2) {
+static Tensor routed(const Tensor& x,const Tensor& ids,const Tensor& gates,const Tensor& w1,const Tensor& w2) {
     TORCH_CHECK(prepare_input && expert_program && reduce_program && common_bytes>0 && down_bytes>0,"unbound CPU TLE entries");
     TORCH_CHECK(x.is_contiguous() && x.scalar_type()==at::kFloat && x.numel()==2048 &&
                 ids.numel()==16 && ids.is_contiguous() && gates.numel()==16 && gates.is_contiguous() &&
@@ -63,6 +71,8 @@ static Tensor cached_tle_routed(const Tensor& x,const Tensor& ids,const Tensor& 
     for(int i=0;i<32;++i)reduce_program(partial,weights.data(),out.data_ptr(),i,0,0,32,1,1);
     return out;
 }
+
+#endif
 
 static Tensor router(const Tensor& x,const Tensor& w,bool ordered){
     if(!ordered) return at::linear(x,w);
@@ -157,7 +167,7 @@ static Post post(const Tensor& out,const Tensor& gate,const Tensor& residual,con
         auto scores=at::sigmoid(logits);
         auto ids=std::get<1>((scores+bias).topk(16,-1,true,false));
         auto gates=scores.gather(1,ids);gates.div_(gates.sum(-1,true));
-        auto expert=cached_tle_routed(h,ids,gates,e1,e2).to(at::kBFloat16);
+        auto expert=routed(h,ids,gates,e1,e2).to(at::kBFloat16);
         auto e=expert.const_data_ptr<BF>();
         auto sh=shared.data_ptr<BF>();
         for(int i=0;i<2048;i+=4){
