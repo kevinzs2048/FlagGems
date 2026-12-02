@@ -18,11 +18,90 @@ static Tensor proj(const Tensor& x,const Tensor& w,int64_t n,int64_t threads){
     return callop(op,{x,w,n,int64_t(0),threads,int64_t(-1),false});
 }
 #if defined(__APPLE__)
-// M5 uses the packed expert operator supplied by its G32 runtime.
+#include "runtime_kai.h"
+#include <c10/util/ParallelGuard.h>
+#include <ATen/core/grad_mode.h>
+#include <omp.h>
+
+// All sixteen experts consume the same row. Pack it once using the Torch
+// library that built these RHS weights. Each down projection has its own row.
 static Tensor routed(const Tensor& x, const Tensor& ids, const Tensor& gates,
                      const Tensor& w1, const Tensor& w2) {
-    static auto op = c10::Dispatcher::singleton().findSchemaOrThrow("flag_gems_arm_g32::moe_decode", "raw");
-    return callop(op, {x, ids, gates, w1, w2, int64_t(2048), int64_t(512), int64_t(32)});
+    constexpr int hidden = 2048, intermediate = 512, top = 16, group = 32;
+    const char* policy = std::getenv("FLAGGEMS_ARM_MOE_DECODE_THREADS");
+    char* end = nullptr;
+    const long requested = policy ? std::strtol(policy, &end, 10) : 0;
+    if (!policy || !*policy || *end || requested < 1 || requested > 64) {
+        static auto op = c10::Dispatcher::singleton().findSchemaOrThrow("flag_gems_arm_g32::moe_decode", "raw");
+        return callop(op, {x, ids, gates, w1, w2, int64_t(hidden), int64_t(intermediate), int64_t(group)});
+    }
+    const int threads = std::min<long>(requested, top);
+    using namespace flag_gems_runtime_kai;
+    static const auto gemv = kernel(1);
+    static const auto pack = torch_kai<decltype(&kai_run_lhs_quant_pack_qai8dxp_f32)>("kai_run_lhs_quant_pack_qai8dxp_f32");
+    static const auto packed_size = torch_kai<decltype(&kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32)>("kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32");
+    TORCH_CHECK(x.is_contiguous() && x.sizes() == at::IntArrayRef({1, hidden}) &&
+                ids.is_contiguous() && gates.is_contiguous() && ids.numel() == top && gates.numel() == top);
+    check_weights(w1, 160, 2 * intermediate, hidden);
+    check_weights(w2, 160, hidden, intermediate);
+    alignas(64) uint8_t lhs[hidden + 64];
+    TORCH_CHECK(gemv.mr == 1 && packed_size(1, hidden, 1, gemv.kr, gemv.sr) <= sizeof(lhs) &&
+                packed_size(1, intermediate, 1, gemv.kr, gemv.sr) <= intermediate + 64);
+    const auto* id = ids.const_data_ptr<int64_t>();
+    const auto* weight = gates.const_data_ptr<float>();
+    std::array<int, top> order;
+    for (int i = 0; i < top; ++i) {
+        TORCH_CHECK(id[i] >= 0 && id[i] < w1.size(0), "Expert out of range");
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return id[a] < id[b]; });
+    for (int i = 1; i < top; ++i) TORCH_CHECK(id[order[i - 1]] != id[order[i]], "Duplicate expert");
+    pack(1, hidden, 1, gemv.kr, gemv.sr, 0, x.const_data_ptr<float>(), hidden * sizeof(float), lhs);
+    auto gu = at::empty({top, 2 * intermediate}, x.options());
+    auto partial = at::empty({top, hidden}, x.options());
+    auto* gu_ptr = gu.data_ptr<float>();
+    auto* part_ptr = partial.data_ptr<float>();
+    const auto* first = w1.const_data_ptr<uint8_t>();
+    const auto* second = w2.const_data_ptr<uint8_t>();
+    const auto stride1 = w1.stride(0), stride2 = w2.stride(0);
+    constexpr auto limit = std::numeric_limits<float>::max();
+    std::exception_ptr failure;
+    std::atomic_flag failed = ATOMIC_FLAG_INIT;
+#pragma omp parallel num_threads(threads)
+    {
+        c10::InferenceMode inference_guard;
+        at::internal::ThreadIdGuard thread_guard(omp_get_thread_num());
+        c10::ParallelGuard parallel_guard(true);
+#pragma omp for schedule(static, 1)
+        for (int i = 0; i < top; ++i) {
+            try {
+                gemv.run(1, 2 * intermediate, hidden, group, lhs, first + id[order[i]] * stride1,
+                         gu_ptr + i * 2 * intermediate, 2 * intermediate * sizeof(float), sizeof(float), -limit, limit);
+                const auto row = gu.narrow(0, i, 1);
+                // The gate half is private to this expert and dead after activation.
+                auto act = row.narrow(1, 0, intermediate);
+                at::silu_(act).mul_(row.narrow(1, intermediate, intermediate));
+                alignas(64) uint8_t down_lhs[intermediate + 64];
+                auto* dst = part_ptr + i * hidden;
+                pack(1, intermediate, 1, gemv.kr, gemv.sr, 0, act.const_data_ptr<float>(),
+                     intermediate * sizeof(float), down_lhs);
+                gemv.run(1, hidden, intermediate, group, down_lhs, second + id[order[i]] * stride2, dst,
+                         hidden * sizeof(float), sizeof(float), -limit, limit);
+                for (int j = 0; j < hidden; ++j) dst[j] *= weight[order[i]];
+            } catch (...) {
+                if (!failed.test_and_set()) failure = std::current_exception();
+            }
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+    auto out = at::empty_like(x);
+    auto* dst = out.data_ptr<float>();
+    for (int j = 0; j < hidden; j += 4) {
+        auto sum = vdupq_n_f32(0);
+        for (int i = 0; i < top; ++i) sum = vaddq_f32(sum, vld1q_f32(part_ptr + i * hidden + j));
+        vst1q_f32(dst + j, sum);
+    }
+    return out;
 }
 #else
 #include <ATen/Parallel.h>
@@ -108,7 +187,10 @@ static std::tuple<Tensor,Tensor> norm(const Tensor &x,const Tensor &prior,const 
         if(add){a=vaddq_f32(a,widen4(rp+i));store4(dst+i,narrow4(a));}
         vst1q_f32(v+i,a);vst1q_f32(sqp+i,vmulq_f32(a,a));
     }
-    const float gain=sq.mean(-1,true).add_(1e-6).rsqrt_().item<float>();
+    // Keep the Torch reduction order. For this fixed width, division by
+    // 2048 is an exact binary scale, and the remaining work is scalar.
+    const float sum = sq.sum(-1, true).item<float>();
+    const float gain = 1.0f / std::sqrt(sum * (1.0f / 2048) + 1e-6f);
     auto sw=scale.const_data_ptr<BF>();auto f=fp32?result.data_ptr<float>():nullptr;
     auto b=fp32?nullptr:result.data_ptr<BF>();
     for(int i=0;i<2048;i+=4){
