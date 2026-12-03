@@ -24,11 +24,13 @@ bandwidth-bound GEMV that streams each weight row once.
 """
 
 import functools
+import os
 import logging
 
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.libdevice as tldevice
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +139,19 @@ def _pick_gemv(M, N, K, device):
         block_n, warps = 4, 4
     else:
         block_n, warps = 4, 2
+    if M == 2 and os.environ.get("FLAGGEMS_W8A8_GEMV_M2_LEGACY") != "1":
+        # gfx1151 cold-weight sweep (~/qwen4-fl/t4/opt/sweep_gemv_m2.txt): keeping the whole-row
+        # K tile at M=2 streams weights at the M=1 rate (2048x4096 79.9 -> 40.2 us,
+        # 4096x2048 54.4 -> 40.1, 8192x2048 95.7 -> 79.1, 1024x2048 20.8 -> 13.5; bit-identical).
+        if K >= 4096:
+            block_n, warps = 2, 8
+        elif K <= 512:
+            block_n, warps = 4, 1
+        elif N >= 8192:
+            block_n, warps = 4, 4
+        else:
+            block_n, warps = 2, 4
+        return dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=warps)
     if block_m > 1:
         # register tile is BLOCK_M x BLOCK_N x BLOCK_K int32
         block_k = min(block_k, 2048 // block_m)
@@ -207,4 +222,70 @@ def w8a8_scaled_mm(x_q, w_q, s_x, s_w, bias=None, out_dtype=torch.bfloat16, conf
                 x_q.stride(0), w_q.stride(0), y.stride(0),
                 HAS_BIAS=bias is not None, EVEN_K=K % cfg["BLOCK_K"] == 0,
                 num_warps=warps, num_stages=stages, **cfg)
+    return y
+
+
+@triton.jit
+def _w8a8_gemv_fq_kernel(
+    x_ptr, w_ptr, sw_ptr, b_ptr, y_ptr,
+    M, N, K,
+    stride_xm, stride_wn, stride_ym,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Small-M W8A8 GEMV with the dynamic per-token int8 activation quant fused in.
+
+    Same arithmetic as dynamic_per_token_quant_int8 (scale = absmax/127,
+    q = clamp(nearbyint(x * 127/absmax))) followed by _w8a8_gemv_kernel, so the
+    result is bit-identical; every program recomputes the (tiny) row absmax
+    instead of launching a separate quant kernel and round-tripping x_q/s_x."""
+    pid_n = tl.program_id(0)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    x_rows = x_ptr + offs_m[:, None] * stride_xm
+    amax = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs_k
+        xf = tl.load(x_rows + k[None, :], mask=mask_m[:, None] & (k[None, :] < K), other=0.0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(xf), axis=1))
+    sx = amax / 127.0
+    inv = tl.where(amax == 0.0, 0.0, 127.0 / amax)
+    w_rows = w_ptr + offs_n.to(tl.int64)[:, None] * stride_wn
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs_k
+        w = tl.load(w_rows + k[None, :], mask=mask_n[:, None], other=0).to(tl.int32)
+        xf = tl.load(x_rows + k[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+        xq = tl.clamp(tldevice.nearbyint(xf * inv[:, None]), -128.0, 127.0).to(tl.int8).to(tl.int32)
+        acc += tl.sum(xq[:, None, :] * w[None, :, :], axis=2)
+    sw = tl.load(sw_ptr + offs_n, mask=mask_n, other=0.0)
+    y = acc.to(tl.float32) * sx[:, None] * sw[None, :]
+    if HAS_BIAS:
+        y += tl.load(b_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+    tl.store(y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :],
+             y.to(y_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+
+
+def w8a8_dynamic_gemv(x, w_q, s_w, bias=None, out_dtype=None, config=None):
+    """y = W8A8 linear with dynamic per-token int8 quant of x fused in (M <= GEMV_MAX_M)."""
+    logger.debug("GEMS W8A8_DYNAMIC_GEMV")
+    assert x.dim() == 2 and x.stride(1) == 1 and w_q.dtype == torch.int8 and w_q.stride(1) == 1
+    M, K = x.shape
+    N = w_q.shape[0]
+    assert w_q.shape[1] == K and M <= GEMV_MAX_M
+    s_w = s_w.reshape(-1)
+    y = torch.empty((M, N), dtype=out_dtype or x.dtype, device=x.device)
+    if M == 0:
+        return y
+    cfg = dict(config or _pick_gemv(M, N, K, x.device))
+    cfg.pop("GEMV", None)
+    warps = cfg.pop("num_warps")
+    b = bias if bias is not None else s_w
+    with torch.cuda.device(x.device):
+        _w8a8_gemv_fq_kernel[(triton.cdiv(N, cfg["BLOCK_N"]),)](
+            x, w_q, s_w, b, y, M, N, K, x.stride(0), w_q.stride(0), y.stride(0),
+            HAS_BIAS=bias is not None, num_warps=warps, num_stages=1, **cfg)
     return y
