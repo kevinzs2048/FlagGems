@@ -177,6 +177,12 @@ def _pick_mrows_config(M, N, K, group):
     if N < 128:
         return dict(BLOCK_M=bm, BLOCK_N=1, BLOCK_K=_pow2_div(K, 2048),
                     num_warps=4, num_stages=1)
+    if bm == 2 and os.environ.get("FLAGGEMS_W8A16_M2_LEGACY") != "1":
+        # gfx1151 cold-weight sweep at M=2 (~/qwen4-fl/t4/opt/sweep_w4_dec.txt):
+        # 12288x2048 129.3 -> 122.7 us, 9216x2048 103.8 -> 94.9, 2048x4096 60.0 -> 48.6
+        if K >= 4096:
+            return dict(BLOCK_M=bm, BLOCK_N=1, BLOCK_K=_pow2_div(K, 4096), num_warps=8, num_stages=1)
+        return dict(BLOCK_M=bm, BLOCK_N=8, BLOCK_K=_pow2_div(K, 2048), num_warps=4, num_stages=1)
     if bm <= 4:
         return dict(BLOCK_M=bm, BLOCK_N=4, BLOCK_K=_pow2_div(K, 2048),
                     num_warps=2 if K <= 2048 else 4, num_stages=1)

@@ -341,6 +341,18 @@ def _pick_gemv_config(M, N, K):
     narrow N tiles; split K only for small-N/large-K shapes."""
     KW = K // 8
     block_m = triton.next_power_of_2(M)
+    if block_m == 2 and N < 4096 and os.environ.get("FLAGGEMS_W4A16_M2_LEGACY") != "1":
+        # gfx1151 cold-weight sweep at M=2, g32 (~/qwen4-fl/t4/opt/sweep_w4_dec.txt):
+        # 1024x2048 16.3 -> 12.1 us (no split-K), 2048x512 7.6 -> 5.0 us
+        if K >= 1024:
+            bkw = min(256, KW)
+            while KW % bkw:
+                bkw //= 2
+            return dict(BLOCK_M=2, BLOCK_N=8, BLOCK_KW=bkw, SPLIT_K=1, num_warps=4, num_stages=1)
+        bkw = min(64, KW)
+        while KW % bkw:
+            bkw //= 2
+        return dict(BLOCK_M=2, BLOCK_N=4, BLOCK_KW=bkw, SPLIT_K=1, num_warps=1, num_stages=1)
     block_kw = min(256 if block_m == 1 else 128, KW)
     while KW % block_kw:
         block_kw //= 2
