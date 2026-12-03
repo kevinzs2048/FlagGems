@@ -139,6 +139,10 @@ def _pick_gemv(M, N, K, device):
         block_n, warps = 4, 4
     else:
         block_n, warps = 4, 2
+    if K <= 256 and N >= 4096 and M <= 2:
+        # short-K wide shapes (Qwen4 HC up 8192x256, int8): cold-weight sweep
+        # (~/qwen4-fl/t4/opt/sweep_hci8.txt) M=1 18.0 -> 13.2 us, M=2 16.0 -> 14.4 us; bit-identical
+        return dict(BLOCK_M=block_m, BLOCK_N=8, BLOCK_K=min(block_k, 256 if M == 1 else 128), num_warps=1)
     if M == 2 and os.environ.get("FLAGGEMS_W8A8_GEMV_M2_LEGACY") != "1":
         # gfx1151 cold-weight sweep (~/qwen4-fl/t4/opt/sweep_gemv_m2.txt): keeping the whole-row
         # K tile at M=2 streams weights at the M=1 rate (2048x4096 79.9 -> 40.2 us,
