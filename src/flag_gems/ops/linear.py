@@ -433,6 +433,55 @@ def _linear_gemv(input_flat, weight, bias, M, K, N, cfg=None):
     return output
 
 
+
+@triton.jit
+def _gemv_mrows_kernel(x_ptr, w_ptr, b_ptr, y_ptr, M, N, K, stride_xm, stride_wn, stride_ym,
+                       HAS_BIAS: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                       BLOCK_K: tl.constexpr):
+    """bf16/fp16 GEMV for 1 <= M <= 4: each weight tile is read once for all M rows
+    (linear_gemv_kernel loops over m and re-reads it)."""
+    pid = tl.program_id(0)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    w_rows = w_ptr + offs_n.to(tl.int64)[:, None] * stride_wn
+    x_rows = x_ptr + offs_m[:, None] * stride_xm
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs_k
+        mk = k < K
+        w = tl.load(w_rows + k[None, :], mask=mask_n[:, None] & mk[None, :], other=0.0).to(tl.float32)
+        x = tl.load(x_rows + k[None, :], mask=mask_m[:, None] & mk[None, :], other=0.0).to(tl.float32)
+        acc += tl.sum(x[:, None, :] * w[None, :, :], axis=2)
+    if HAS_BIAS:
+        acc += tl.load(b_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+    tl.store(y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :], acc.to(y_ptr.dtype.element_ty),
+             mask=mask_m[:, None] & mask_n[None, :])
+
+
+_MROWS = os.environ.get("GEMS_LINEAR_MROWS", "1") == "1"
+
+
+def _mrows_config(M, N, K, device):
+    """gfx1151 cold-weight sweep (~/qwen4-fl/t4/opt/sweep_bf16_m2.txt): lm_head 248320x2048
+    M=1 4330 -> 4116 us (247 GB/s), M=2 6780 -> 4136 us (the M>1 path took the tiled GEMM)."""
+    if not (_MROWS and M <= 4 and N >= 65536 and K <= 4096 and _wide_gpu(device)):
+        return None
+    return (1 if M == 1 else 2), min(2048, triton.next_power_of_2(K)), 8
+
+
+def _linear_gemv_mrows(x, weight, bias, M, K, N, cfg):
+    bn, bk, nw = cfg
+    y = torch.empty((M, N), device=x.device, dtype=x.dtype)
+    with torch_device_fn.device(x.device):
+        _gemv_mrows_kernel[(triton.cdiv(N, bn),)](
+            x, weight, bias if bias is not None else weight, y, M, N, K,
+            x.stride(0), weight.stride(0), y.stride(0), HAS_BIAS=bias is not None,
+            BLOCK_M=triton.next_power_of_2(M), BLOCK_N=bn, BLOCK_K=bk, num_warps=nw, num_stages=1)
+    return y
+
 def _wide_half_gemm_config(M, N, K):
     """gfx1151 bf16/fp16 tiles for M >= 128 (raw-kernel sweep, GPU time, Qwen4
     shapes). The libtuner list is NVIDIA's (3-6 stages; 64 KB LDS here) and its
@@ -614,7 +663,11 @@ def linear(input, weight, bias=None):
     input_flat = input.view(-1, K)
     M = input_flat.shape[0]
 
-    if input.dtype == torch.float32 and M <= _GEMV_MAX_M:
+    mrows = (_mrows_config(M, N, K, input.device)
+             if input.dtype in (torch.float16, torch.bfloat16) and weight.stride(1) == 1 else None)
+    if mrows is not None:
+        output = _linear_gemv_mrows(input_flat, weight, bias, M, K, N, mrows)
+    elif input.dtype == torch.float32 and M <= _GEMV_MAX_M:
         output = _linear_gemv(input_flat, weight, bias, M, K, N)
     elif (
         _HALF_GEMV
