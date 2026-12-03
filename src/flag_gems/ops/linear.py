@@ -467,9 +467,13 @@ _MROWS = os.environ.get("GEMS_LINEAR_MROWS", "1") == "1"
 def _mrows_config(M, N, K, device):
     """gfx1151 cold-weight sweep (~/qwen4-fl/t4/opt/sweep_bf16_m2.txt): lm_head 248320x2048
     M=1 4330 -> 4116 us (247 GB/s), M=2 6780 -> 4136 us (the M>1 path took the tiled GEMM)."""
-    if not (_MROWS and M <= 4 and N >= 65536 and K <= 4096 and _wide_gpu(device)):
+    if not (_MROWS and M <= 4 and _wide_gpu(device)):
         return None
-    return (1 if M == 1 else 2), min(2048, triton.next_power_of_2(K)), 8
+    if N >= 65536 and K <= 4096:  # lm_head
+        return (1 if M == 1 else 2), min(2048, triton.next_power_of_2(K)), 8
+    if M >= 2 and N <= 512 and K >= 4096:  # HC down 272x8192: M=2 27.3 -> 22.4 us (M=1 already 21.7)
+        return 2, 2048, 4
+    return None
 
 
 def _linear_gemv_mrows(x, weight, bias, M, K, N, cfg):
