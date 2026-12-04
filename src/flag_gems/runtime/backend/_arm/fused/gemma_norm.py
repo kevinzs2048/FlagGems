@@ -3,6 +3,7 @@
 """Prepared ordinary CPU Triton Gemma arithmetic with the ARM rounding order."""
 
 import ctypes
+from functools import lru_cache
 import threading
 
 import torch
@@ -14,8 +15,9 @@ _owners = None
 _initialized = False
 
 
-@triton.jit(do_not_specialize_on_alignment=["x", "w", "r", "y"])
-def _gemma_ordered(
+@triton.jit
+def _gemma_row(
+    row,
     x,
     w,
     r,
@@ -24,8 +26,8 @@ def _gemma_ordered(
     RESIDUAL: tl.constexpr,
     EPS: tl.constexpr,
     B: tl.constexpr,
+    GROUPS: tl.constexpr = 1,
 ):
-    row = tl.program_id(0)
     lanes = tl.arange(0, 8)
     acc = tl.full((8,), 0, tl.float32)
     for off in range(0, D // 8 * 8, 8):
@@ -64,8 +66,51 @@ def _gemma_ordered(
             value = tl.load(r + row * D + indices, indices < D, 0).to(tl.float32)
         else:
             value = tl.load(x + row * D + indices, indices < D, 0).to(tl.float32)
-        weight = tl.load(w + indices, indices < D, 0).to(tl.float32) + 1.0
+        weight = (
+            tl.load(w + (row % GROUPS) * D + indices, indices < D, 0).to(tl.float32)
+            + 1.0
+        )
         tl.store(y + row * D + indices, value * scale * weight, indices < D)
+
+
+@triton.jit(do_not_specialize_on_alignment=["x", "w", "r", "y"])
+def _gemma_ordered(
+    x,
+    w,
+    r,
+    y,
+    D: tl.constexpr,
+    RESIDUAL: tl.constexpr,
+    EPS: tl.constexpr,
+    B: tl.constexpr,
+    GROUPS: tl.constexpr = 1,
+):
+    _gemma_row(tl.program_id(0), x, w, r, y, D, RESIDUAL, EPS, B, GROUPS)
+
+
+@triton.jit(do_not_specialize_on_alignment=["x", "w", "y"])
+def _four_groups(x, w, y, D: tl.constexpr):
+    for group in range(4):
+        _gemma_row(group, x, w, y, y, D, False, 1.0e-6, 128, 4)
+
+
+@lru_cache(maxsize=4)
+def _four_entry(hidden):
+    buf = torch.empty(hidden, dtype=torch.bfloat16)
+    kernel = _four_groups.warmup(
+        buf,
+        buf,
+        buf,
+        hidden,
+        grid=(1,),
+        enable_single_program_entry=True,
+        enable_fp_fusion=torch.ops.flag_gems_arm_gdn.gemma_triton_fp_fusion(),
+    )
+    library = ctypes.CDLL(kernel.metadata_group[kernel.name + ".so"])
+    fn = getattr(library, kernel.metadata.single_program_name)
+    fn.argtypes = [ctypes.c_void_p] * 3
+    fn.restype = None
+    return kernel, library, fn
 
 
 def prepare_gemma_triton():
@@ -116,3 +161,31 @@ def prepare_gemma_triton():
             ops.register_gemma_triton_kernel(hidden, fused, address)
         _initialized = True
     return ops
+
+
+def grouped_gemma_norm(x, weight, hidden):
+    rows, width = x.shape
+    groups = width // hidden
+    assert (
+        width == weight.numel() == groups * hidden
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    )
+    output = torch.empty_like(x)
+    if rows == 1 and groups == 4:
+        _four_entry(hidden)[2](x.data_ptr(), weight.data_ptr(), output.data_ptr())
+        return output
+    _gemma_ordered[(rows * groups,)](
+        x,
+        weight,
+        output,
+        output,
+        hidden,
+        False,
+        1e-6,
+        128,
+        groups,
+        enable_fp_fusion=torch.ops.flag_gems_arm_gdn.gemma_triton_fp_fusion(),
+        num_cpu_threads=1 if rows == 1 else torch.get_num_threads(),
+    )
+    return output

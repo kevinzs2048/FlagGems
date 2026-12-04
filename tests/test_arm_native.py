@@ -1348,3 +1348,239 @@ def test_arm_bf16_elementwise_invalid_inputs(arm_bf16_elementwise):
         op(x[:, ::2], x[:, ::2])
     with pytest.raises(RuntimeError), torch.enable_grad():
         op(x.requires_grad_(), x)
+
+
+@pytest.mark.parametrize("m,length", [(1, 599), (64, 512)])
+def test_arm_ordered_attention_values(m, length):
+    from flag_gems.runtime.backend._arm.ops.ordered_attention import value_product
+
+    rng = torch.Generator().manual_seed(54)
+    probs = torch.randn((16, m, length), generator=rng).softmax(-1).bfloat16()
+    # KV page layout interleaves keys and values.
+    values = torch.randn((length, 2, 2, 256), generator=rng).bfloat16()[:, :, 1]
+    expected = torch.bmm(probs, values.transpose(0, 1).repeat_interleave(8, 0))
+    assert torch.equal(value_product(probs, values), expected)
+
+
+@pytest.mark.parametrize("rows,k", [(1, 2048), (8, 256)])
+def test_arm_smooth_g32_expert_input(rows, k):
+    from flag_gems.runtime.backend._arm.ops.smooth_a8 import smooth_rows
+    from flag_gems.runtime.backend._arm.tle_raw.routed_smooth_g32 import (
+        selected_gemv,
+        weighted_experts,
+    )
+
+    rng = torch.Generator().manual_seed(493)
+    x = torch.randn((rows, k), generator=rng).bfloat16()
+    x[-1, :16] = 0
+    scale = torch.rand(k, generator=rng) + 0.5
+    smooth = (x.float() / scale).bfloat16().float()
+    steps = smooth.abs().amax(-1, keepdim=True) / 127
+    q = (smooth / torch.where(steps > 0, steps, 1)).round().clamp(-127, 127)
+    padded = torch.nn.functional.pad(q, (0, 32))
+    padded[:, -2:] = torch.tensor([-128, 127])
+    dense, s = smooth_rows(x, scale)
+    lhs, packed_s = smooth_rows(x, scale, True)
+    assert torch.equal(s, steps) and torch.equal(s, packed_s)
+    assert torch.equal(dense, padded)
+    assert torch.equal(lhs[:, : k + 32], padded.to(torch.int8))
+    assert torch.equal(
+        lhs[:, -8:].contiguous().view(torch.int32),
+        torch.tensor([[0, 1065353216]], dtype=torch.int32).expand(rows, 2),
+    )
+    zero, zero_step = smooth_rows(torch.zeros_like(x), scale)
+    assert not torch.count_nonzero(zero[:, :k]) and not torch.count_nonzero(zero_step)
+    path = os.getenv("FLAGGEMS_ARM_NATIVE_LIBRARY")
+    if not path:
+        pytest.skip("requires the packaged Arm G32 dot kernel")
+    lib = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+    torch.ops.load_library(lib._name)
+    g32 = torch.ops.flag_gems_arm_g32
+    n = 256
+    weights = []
+    for _ in range(9):
+        w = torch.randint(-8, 8, (n, k), generator=rng, dtype=torch.int8)
+        weights.append(
+            g32.pack(
+                torch.nn.functional.pad(w, (0, 32)),
+                torch.rand((n, k // 32 + 1), generator=rng).bfloat16(),
+                0,
+            )
+        )
+    ids = torch.tensor([8, 4, 1, 3, 7, 2, 5, 0])
+    table = torch.tensor([w.data_ptr() for w in weights])
+    expected = []
+    for i, e in enumerate(ids.tolist()):
+        r = 0 if rows == 1 else i
+        y = g32.linear(dense[r : r + 1], weights[e], n, 0, 1, 0)
+        expected.append((y * steps[r]).bfloat16())
+    result = selected_gemv(lhs, table, ids, s, n)
+    assert torch.equal(result, torch.cat(expected))
+    gates = torch.rand(8, generator=rng).bfloat16()
+    acc = torch.zeros_like(result[:1])
+    for i in range(8):
+        acc.add_(result[i] * gates[i])
+    assert torch.equal(weighted_experts(result, gates), acc)
+
+
+def test_arm_grouped_smooth_experts_partial_panels():
+    import ctypes
+    import os
+
+    from flag_gems.runtime.backend._arm.ops.smooth_a8 import smooth_rows
+    from flag_gems.runtime.backend._arm.tle_raw.routed_smooth_g32 import (
+        expert_panels,
+        grouped_gemm,
+        reduce_grouped,
+    )
+
+    path = os.getenv("FLAGGEMS_ARM_NATIVE_LIBRARY")
+    if not path:
+        pytest.skip("Test requires the packaged Arm G32 I8MM kernel")
+    lib = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+    torch.ops.load_library(lib._name)
+    g32 = torch.ops.flag_gems_arm_g32
+    rng = torch.Generator().manual_seed(82)
+    k, n = 256, 512
+    ids = torch.tensor([[2, 0], [3, 2], [0, 2], [3, 2], [2, 0]])
+    order = ids.flatten().argsort(stable=True)
+    counts = ids.flatten().bincount(minlength=4).tolist()
+    inp = torch.randn((len(ids), k), generator=rng).bfloat16()
+    packed, scales = smooth_rows(inp, torch.ones(k), unit=True)
+    rows = order // ids.shape[1]
+    rhs = [
+        g32.pack(
+            torch.nn.functional.pad(
+                torch.randint(-8, 8, (n, k), generator=rng, dtype=torch.int8), (0, 32)
+            ),
+            torch.rand((n, k // 32 + 1), generator=rng).bfloat16(),
+            0,
+        )
+        for _ in counts
+    ]
+    expr = grouped_gemm(
+        packed[rows],
+        scales[rows],
+        torch.tensor([w.data_ptr() for w in rhs]),
+        expert_panels(counts),
+        n,
+    )
+    expected = []
+    start = 0
+    for w, count in zip(rhs, counts):
+        if count:
+            idx = rows[start : start + count]
+            expected.append(
+                (g32.linear(packed[idx], w, n, 0, 1, 0) * scales[idx]).bfloat16()
+            )
+            start += count
+    assert torch.equal(torch.cat(expected), expr)
+    gates = torch.rand(ids.shape, generator=rng).bfloat16()
+    slots = ids.argsort(1)
+    positions = order.argsort().reshape_as(ids).gather(1, slots)
+    actual = reduce_grouped(expr, gates.gather(1, slots), positions)
+    ordered = torch.zeros_like(actual)
+    for j in range(ids.shape[1]):
+        ordered.add_(expr[positions[:, j]] * gates.gather(1, slots)[:, j, None])
+    assert torch.equal(actual, ordered)
+
+
+def test_arm_single_token_moe_finish():
+    from flag_gems.runtime.backend._arm.ops.residual_mix import finish_experts
+
+    rng = torch.Generator().manual_seed(123)
+
+    def values(*shape):
+        return torch.randn(shape, generator=rng).bfloat16()
+
+    residual = values(1, 8192)
+    experts = values(8, 2048)
+    gates = values(8)
+    shared = values(1, 2048)
+    shared_gate = values(1, 1)
+    inject = values(1, 4)
+    acc = torch.zeros_like(shared)
+    for i in range(8):
+        acc.add_(experts[i] * gates[i])
+    acc = acc + shared * shared_gate
+    expected = residual + (acc[:, None, :] * inject[:, :, None]).flatten(1)
+    torch.testing.assert_close(
+        finish_experts(residual, experts, gates, shared, shared_gate, inject),
+        expected,
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_arm_shared_and_routed_expert_smooth_scales():
+    from flag_gems.runtime.backend._arm.ops.smooth_a8 import smooth_rows
+    from flag_gems.runtime.backend._arm.tle_raw.routed_smooth_g32 import expert_pair
+
+    path = os.environ.get("FLAGGEMS_ARM_NATIVE_LIBRARY")
+    if not path:
+        pytest.skip("Test requires the packaged Arm G32 dot kernel")
+    lib = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+    torch.ops.load_library(lib._name)
+    g32 = torch.ops.flag_gems_arm_g32
+    rng = torch.Generator().manual_seed(120)
+    h, mid = 256, 128
+
+    def pack(n, k):
+        q = torch.nn.functional.pad(
+            torch.randint(-8, 8, (n, k), generator=rng, dtype=torch.int8), (0, 32)
+        )
+        return g32.pack(q, torch.rand(n, k // 32 + 1, generator=rng).bfloat16(), 0)
+
+    up = [pack(2 * mid, h) for _ in range(9)]
+    down = [pack(h, mid) for _ in range(9)]
+    tables = [torch.tensor([t.data_ptr() for t in w[:8]]) for w in (up, down)]
+    x = torch.randn(1, h, generator=rng).bfloat16()
+    s0 = torch.ones(h)
+    s1 = torch.rand(h, generator=rng) + 0.1
+    s2 = torch.ones(mid)
+    s3 = torch.rand(mid, generator=rng) + 0.2
+    l0, a0 = smooth_rows(x, s0, True, unit=True)
+    l1, a1 = smooth_rows(x, s1, True)
+    idx = torch.arange(8)
+    out = expert_pair(
+        l0, a0, tables, idx, s2, h, mid, True, (l1, a1, up[-1], down[-1], s3, False)
+    )
+    ref = []
+    for e in range(9):
+        q, a = smooth_rows(x, s0 if e < 8 else s1)
+        gate, value = (
+            (g32.linear(q, up[e], 2 * mid, 0, 1, 0) * a).bfloat16().chunk(2, -1)
+        )
+        q, a = smooth_rows(torch.nn.functional.silu(gate) * value, s2 if e < 8 else s3)
+        ref.append((g32.linear(q, down[e], h, 0, 1, 0) * a).bfloat16())
+    assert torch.equal(torch.cat(ref),out)
+
+
+@pytest.mark.parametrize("n,k", [(260, 8192), (8192, 256)])
+def test_arm_ordered_bf16_prefill_projection(n, k):
+    from flag_gems.runtime.backend._arm.fused.ordered_bf16 import (
+        _library,
+        ordered_bf16_linear,
+    )
+
+    if _library() is None:
+        pytest.skip("Requires the M5 SME kernel")
+    rng = torch.Generator().manual_seed(834)
+    x = torch.randn(512, k, generator=rng).bfloat16()
+    w = torch.randn(n, k, generator=rng).bfloat16()
+    with torch.inference_mode():
+        assert torch.equal(ordered_bf16_linear(x, w), torch.nn.functional.linear(x, w))
+
+
+def test_arm_prefill_mix_preserves_bf16_rounding():
+    from flag_gems.runtime.backend._arm.ops.residual_mix import low_gain, table_mix
+
+    rng = torch.Generator().manual_seed(932)
+    proj = torch.randn(512, 260, generator=rng).bfloat16()
+    logits = torch.randn(512, 8192, generator=rng).bfloat16()
+    x = torch.randn(512, 8192, generator=rng).bfloat16()
+    low, gain = low_gain(proj)
+    assert torch.equal(low, torch.nn.functional.silu(proj[:, :256] / 4))
+    assert torch.equal(gain, 2 * (proj[:, 256:] / 4).sigmoid())
+    expected = (logits.sigmoid() * x).view(512, 4, 2048).mean(1)
+    assert torch.equal(table_mix(logits, x), expected)

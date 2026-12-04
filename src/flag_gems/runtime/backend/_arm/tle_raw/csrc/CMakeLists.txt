@@ -208,3 +208,22 @@ if(FLAGGEMS_INSTALL)
   install(FILES LICENSE.sleef.txt
     DESTINATION flag_gems/runtime/backend/_arm/tle_raw/lib)
 endif()
+
+if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang")
+  include(CheckCXXSourceCompiles)
+  set(_ordered_saved_flags "${CMAKE_REQUIRED_FLAGS}")
+  set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -mcpu=apple-m4")
+  check_cxx_source_compiles("#include <arm_sme.h>
+    __arm_locally_streaming int width() { return svcntsw(); }
+    int main() { return width(); }" FLAGGEMS_HAS_APPLE_SME)
+  set(CMAKE_REQUIRED_FLAGS "${_ordered_saved_flags}")
+  find_package(OpenMP QUIET COMPONENTS CXX)
+  if(FLAGGEMS_HAS_APPLE_SME AND OpenMP_CXX_FOUND)
+    add_library(flag_gems_ordered_bf16 SHARED ordered_bf16_sme.cpp)
+    target_compile_options(flag_gems_ordered_bf16 PRIVATE -mcpu=apple-m4 -O3 -ffp-contract=off)
+    target_link_libraries(flag_gems_ordered_bf16 PRIVATE OpenMP::OpenMP_CXX)
+    if(FLAGGEMS_INSTALL)
+      install(TARGETS flag_gems_ordered_bf16 LIBRARY DESTINATION flag_gems/runtime/backend/_arm/tle_raw/lib)
+    endif()
+  endif()
+endif()
