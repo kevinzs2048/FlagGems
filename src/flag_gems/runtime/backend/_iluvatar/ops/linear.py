@@ -13,14 +13,40 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.pad import constant_pad_nd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+
+from .qwen4_decode_projection import qwen4_decode_projection
+from .qwen4_pair_linear import qwen4_pair_linear
+
+
+QWEN4_GEMV_MODE = os.environ.get("FLAGGEMS_ILUVATAR_QWEN4_GEMV", "")
+
+QWEN4_PAIR_TILES = {
+    (256, 2048): (2, 2048, 4),
+    (256, 8192): (2, 8192, 4),
+    (640, 2048): (2, 512, 4),
+    (1024, 2048): (2, 2048, 4),
+    (2048, 512): (8, 64, 2),
+    (9216, 2048): (2, 512, 4),
+    (12288, 2048): (8, 64, 2),
+}
+QWEN4_PAIR_MODE = os.environ.get("FLAGGEMS_ILUVATAR_QWEN4_PAIR_LINEAR", "")
+QWEN4_PAIR_ENABLED = QWEN4_PAIR_MODE in ("1", "preserve_selectors")
+if QWEN4_PAIR_MODE == "preserve_selectors":
+    # Retain the original reduction for the MoE router and QSA top-k indexer.
+    QWEN4_PAIR_TILES = {
+        shape: tile for shape, tile in QWEN4_PAIR_TILES.items()
+        if shape not in ((256, 2048), (640, 2048))
+    }
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +140,21 @@ def linear_kernel(
         tl.atomic_add(C, acc.to(output_ptr.dtype.element_ty), mask=mask)
 
 
+_single_token_linear = linear_kernel.jit_function
+
+# (output features, input features) -> (output tile, K tile, warps).
+# The 2048 x 4096 contraction uses N=16. N=32 was slightly faster in isolation
+# but produced rare BF16 differences during long decode.
+_QWEN4_B1_TILES = {
+    (256, 2048): (16, 256, 4),
+    (256, 8192): (16, 256, 4),
+    (640, 2048): (64, 256, 4),
+    (1024, 2048): (64, 256, 4),
+    (2048, 512): (16, 128, 2),
+    (2048, 4096): (16, 128, 2),
+}
+
+
 def linear(input, weight, bias=None):
     logger.debug("GEMS_ILUVATAR LINEAR")
 
@@ -132,7 +173,57 @@ def linear(input, weight, bias=None):
     K = input.shape[-1]
     N = weight.shape[0]
 
+    if (os.environ.get("MR100_TLE_TRIAL") == "1" and bias is None
+            and (N, K) in ((8192, 256), (9216, 2048), (256, 2048), (2048, 4096))
+            and input.dtype == weight.dtype == torch.bfloat16
+            and weight.is_contiguous() and input.is_contiguous()):
+        from .qwen4_tle_gemm import trial_linear
+        trial = trial_linear(input, weight, M, N, K)
+        if trial is not None:
+            return trial.squeeze(0) if single_1d else trial
+
+    if (
+        QWEN4_GEMV_MODE in ("gate", "full")
+        and (M == 1 or (QWEN4_GEMV_MODE == "full" and 2 <= M <= 4))
+        and bias is None
+        and input.dtype == weight.dtype == torch.bfloat16
+        and input.is_contiguous()
+        and weight.is_contiguous()
+        and (
+            (N, K) == (1, 2048)
+            or (QWEN4_GEMV_MODE == "full" and (N, K) in ((272, 8192), (64, 2048)))
+        )
+    ):
+        with torch_device_fn.device(input.device):
+            output = qwen4_decode_projection(input, weight)
+        return output.squeeze(0) if single_1d else output
+
+    if (
+        QWEN4_PAIR_ENABLED and M == 2 and bias is None
+        and input.dtype == weight.dtype == torch.bfloat16
+        and input.is_contiguous() and weight.is_contiguous() and (N, K) in QWEN4_PAIR_TILES
+    ):
+        with torch_device_fn.device(input.device):
+            return qwen4_pair_linear(input, weight, *QWEN4_PAIR_TILES[(N, K)])
+
     input_flat = input.view(M, K)
+    # MR-V100 BF16 matrix instructions need a complete input row tile for
+    # short prefill. Keep the single-row decode and larger matrices as-is.
+    pad_small_batch = input.dtype == torch.bfloat16 and 1 < M < 16
+    if pad_small_batch:
+        if 2 <= M <= 4 and QWEN4_GEMV_MODE == "full":
+            # Keep the physical BF16 tile required by MR-V100. The Triton pad
+            # copies the live rows and fills the tail in one launch.
+            input_flat = constant_pad_nd(input_flat, (0, 0, 0, 16 - M))
+        else:
+            input_flat = torch.cat((input_flat, input_flat.new_zeros((16 - M, K))))
+        M = 16
+    tile = None
+    if (QWEN4_GEMV_MODE == "full" and M == 1 and bias is None
+            and input.dtype == weight.dtype == torch.bfloat16
+            and input_flat.is_contiguous() and weight.is_contiguous()):
+        tile = _QWEN4_B1_TILES.get((N, K))
+
     weight = weight.contiguous()
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
 
@@ -142,7 +233,14 @@ def linear(input, weight, bias=None):
     )
 
     with torch_device_fn.device(input.device):
-        linear_kernel[grid](
+        kernel = linear_kernel
+        options = {}
+        if tile is not None:
+            bn, bk, warps = tile
+            kernel = _single_token_linear
+            options = dict(BLOCK_M=1, BLOCK_N=bn, BLOCK_K=bk, EVEN_K=True,
+                           num_warps=warps, num_stages=2)
+        kernel[grid](
             input_flat,
             weight,
             bias if bias is not None else weight,
@@ -160,8 +258,11 @@ def linear(input, weight, bias=None):
             BIAS=bias is not None,
             GROUP_M=8,
             SPLIT_K=1,
+            **options,
         )
 
+    if pad_small_batch:
+        output = output[:batch_size]
     output = output.view(*batch_dims, N)
     if single_1d:
         output = output.squeeze(0)

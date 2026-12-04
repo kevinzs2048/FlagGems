@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import os
 
 from ..utils.pointwise_dynamic import ModuleGenerator
 from ._native_batch_norm_legit_functional import _native_batch_norm_legit_functional
@@ -138,3 +139,8 @@ __all__ = [
     "var_correction",
     "var_dim",
 ]
+
+if os.environ.get("FLAGGEMS_ILUVATAR_QWEN4_GDN_STATE_MASK") == "1":
+    from .qwen4_gdn_state_mask import index_put_
+
+    __all__.append("index_put_")
