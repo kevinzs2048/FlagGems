@@ -51,11 +51,10 @@ def test_expert_dot_group32(weighted, batch):
 
 
 @pytest.mark.parametrize("input_shape", [(2048,), (1, 2048), (1, 1, 2048)])
-def test_single_token_shared_expert_gate(input_shape, monkeypatch):
+def test_single_token_shared_expert_gate(input_shape):
     import importlib
 
     backend = importlib.import_module("flag_gems.runtime.backend._iluvatar.ops.linear")
-    monkeypatch.setattr(backend, "QWEN4_GEMV_MODE", "gate")
     generator = torch.Generator().manual_seed(1)
     x = torch.randn(input_shape, generator=generator).bfloat16()
     w = torch.randn((1, 2048), generator=generator).bfloat16()
@@ -66,11 +65,10 @@ def test_single_token_shared_expert_gate(input_shape, monkeypatch):
 
 
 @pytest.mark.parametrize("n,k", [(64, 2048), (272, 8192)])
-def test_single_token_split_k_projection(n, k, monkeypatch):
+def test_single_token_split_k_projection(n, k):
     import importlib
 
     backend = importlib.import_module("flag_gems.runtime.backend._iluvatar.ops.linear")
-    monkeypatch.setattr(backend, "QWEN4_GEMV_MODE", "full")
     generator = torch.Generator().manual_seed(37)
     # Integer products keep the FP32 reference exact and exercise every K tile.
     x = torch.randint(-3, 4, (1, k), generator=generator).bfloat16()
@@ -81,11 +79,10 @@ def test_single_token_split_k_projection(n, k, monkeypatch):
 
 
 @pytest.mark.parametrize("strided", [False, True])
-def test_two_token_bf16_linear(strided, monkeypatch):
+def test_two_token_bf16_linear(strided):
     import importlib
 
     backend = importlib.import_module("flag_gems.runtime.backend._iluvatar.ops.linear")
-    monkeypatch.setattr(backend, "QWEN4_GEMV_MODE", "full")
     rng = torch.Generator().manual_seed(103)
     x = torch.randint(-2, 3, (1, 2, 4096), generator=rng).bfloat16()
     weight = torch.randint(-2, 3, (64, 2048), generator=rng).bfloat16()
@@ -100,17 +97,40 @@ def test_two_token_bf16_linear(strided, monkeypatch):
 
 @pytest.mark.parametrize("batch", [2, 3, 4])
 @pytest.mark.parametrize("n,k", [(1, 2048), (64, 2048), (272, 8192)])
-def test_small_batch_decode_projection(batch, n, k, monkeypatch):
+def test_small_batch_decode_projection(batch, n, k):
     import importlib
 
     backend = importlib.import_module("flag_gems.runtime.backend._iluvatar.ops.linear")
-    monkeypatch.setattr(backend, "QWEN4_GEMV_MODE", "full")
     rng = torch.Generator().manual_seed(123)
     x = torch.randint(-2, 3, (batch, k), generator=rng).bfloat16()
     weight = torch.randint(-2, 3, (n, k), generator=rng).bfloat16()
     expected = (x.double() @ weight.double().T).bfloat16()
     result = backend.linear(x.to(flag_gems.device), weight.to(flag_gems.device)).cpu()
     assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("rows,n,mr_v100,projection,pad", [
+    (1, 64, True, True, False), (4, 64, True, True, False),
+    (3, 256, True, False, True), (3, 192, True, False, False),
+    (3, 64, False, False, False), (8, 64, True, False, False),
+    (16, 64, True, False, False),
+])
+def test_mr_v100_decode_dispatch(rows, n, mr_v100, projection, pad, monkeypatch):
+    import importlib
+    from unittest.mock import Mock
+
+    backend = importlib.import_module("flag_gems.runtime.backend._iluvatar.ops.linear")
+    monkeypatch.setattr(backend, "_is_mr_v100", lambda device: mr_v100)
+    project = Mock(wraps=backend.qwen4_decode_projection)
+    pad_input = Mock(wraps=backend.constant_pad_nd)
+    monkeypatch.setattr(backend, "qwen4_decode_projection", project)
+    monkeypatch.setattr(backend, "constant_pad_nd", pad_input)
+    x = torch.ones((rows, 2048), dtype=torch.bfloat16, device=flag_gems.device)
+    w = torch.ones((n, 2048), dtype=x.dtype, device=x.device)
+    result = backend.linear(x, w)
+    assert project.called == projection
+    assert pad_input.called == pad
+    assert torch.equal(result, torch.full_like(result, 2048))
 
 
 @pytest.mark.parametrize("rows", [1, 2, 3, 4])
@@ -171,9 +191,9 @@ def test_b1_linear_tiles_match_generic(n, k, monkeypatch):
     generator = torch.Generator().manual_seed(720)
     weight = torch.randn((n, k), generator=generator).bfloat16().to(flag_gems.device)
     x = torch.randn((1, 1, k), generator=generator).bfloat16().to(flag_gems.device)
-    monkeypatch.setattr(backend, "QWEN4_GEMV_MODE", "")
-    expected = backend.linear(x, weight)
-    monkeypatch.setattr(backend, "QWEN4_GEMV_MODE", "full")
+    with monkeypatch.context() as generic:
+        generic.setattr(backend, "_is_mr_v100", lambda device: False)
+        expected = backend.linear(x, weight)
     actual = backend.linear(x, weight)
     assert actual.shape == (1, 1, n)
     assert torch.equal(actual, expected)

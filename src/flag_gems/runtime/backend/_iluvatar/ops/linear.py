@@ -14,6 +14,7 @@
 
 import logging
 import os
+from functools import lru_cache
 
 import torch
 import triton
@@ -27,8 +28,6 @@ from flag_gems.utils import libentry, libtuner
 from .qwen4_decode_projection import qwen4_decode_projection
 from .qwen4_pair_linear import qwen4_pair_linear
 
-
-QWEN4_GEMV_MODE = os.environ.get("FLAGGEMS_ILUVATAR_QWEN4_GEMV", "")
 
 QWEN4_PAIR_TILES = {
     (256, 2048): (2, 2048, 4),
@@ -155,6 +154,20 @@ _QWEN4_B1_TILES = {
 }
 
 
+_QWEN4_DECODE_PROJECTIONS = {(1, 2048), (64, 2048), (272, 8192)}
+# Physical (output features, input features) used by this model. Keep the
+# generic padding implementation for unrelated BF16 linear shapes.
+_QWEN4_PAD_SHAPES = _QWEN4_DECODE_PROJECTIONS.union(
+    _QWEN4_B1_TILES, QWEN4_PAIR_TILES,
+    {(8192, 256), (10240, 2048), (12288, 2048), (248320, 2048)},
+)
+
+
+@lru_cache(maxsize=None)
+def _is_mr_v100(device):
+    return torch.cuda.get_device_name(device) == "Iluvatar MR-V100"
+
+
 def linear(input, weight, bias=None):
     logger.debug("GEMS_ILUVATAR LINEAR")
 
@@ -182,17 +195,16 @@ def linear(input, weight, bias=None):
         if trial is not None:
             return trial.squeeze(0) if single_1d else trial
 
-    if (
-        QWEN4_GEMV_MODE in ("gate", "full")
-        and (M == 1 or (QWEN4_GEMV_MODE == "full" and 2 <= M <= 4))
-        and bias is None
+    small_decode = (
+        1 <= M <= 4
         and input.dtype == weight.dtype == torch.bfloat16
-        and input.is_contiguous()
-        and weight.is_contiguous()
-        and (
-            (N, K) == (1, 2048)
-            or (QWEN4_GEMV_MODE == "full" and (N, K) in ((272, 8192), (64, 2048)))
-        )
+        and (N, K) in _QWEN4_PAD_SHAPES
+        and _is_mr_v100(input.device)
+    )
+    if (
+        small_decode and bias is None
+        and (N, K) in _QWEN4_DECODE_PROJECTIONS
+        and input.is_contiguous() and weight.is_contiguous()
     ):
         with torch_device_fn.device(input.device):
             output = qwen4_decode_projection(input, weight)
@@ -211,7 +223,7 @@ def linear(input, weight, bias=None):
     # short prefill. Keep the single-row decode and larger matrices as-is.
     pad_small_batch = input.dtype == torch.bfloat16 and 1 < M < 16
     if pad_small_batch:
-        if 2 <= M <= 4 and QWEN4_GEMV_MODE == "full":
+        if small_decode:
             # Keep the physical BF16 tile required by MR-V100. The Triton pad
             # copies the live rows and fills the tail in one launch.
             input_flat = constant_pad_nd(input_flat, (0, 0, 0, 16 - M))
@@ -219,8 +231,7 @@ def linear(input, weight, bias=None):
             input_flat = torch.cat((input_flat, input_flat.new_zeros((16 - M, K))))
         M = 16
     tile = None
-    if (QWEN4_GEMV_MODE == "full" and M == 1 and bias is None
-            and input.dtype == weight.dtype == torch.bfloat16
+    if (small_decode and M == 1 and bias is None
             and input_flat.is_contiguous() and weight.is_contiguous()):
         tile = _QWEN4_B1_TILES.get((N, K))
 
